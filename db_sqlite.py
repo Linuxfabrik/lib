@@ -32,7 +32,7 @@ This is one typical use case of this library (taken from `disk-io`):
 """
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026112501'
+__version__ = '2026113001'
 
 import csv
 import functools
@@ -1263,7 +1263,7 @@ def delete(conn, sql, data=None, delete_db_on_operational_error=True):
         return False, f'Query failed: {sql}, Error: {e}, Data: {data}'
 
 
-def _counter_deltas(filename, name, counters):
+def _counter_deltas(filename, name, counters, lookback=None):
     """Store `counters` as the newest sample of `name` in the cache `filename` and
     return how far each moved since the sample before, as `(deltas, seconds)`.
 
@@ -1271,6 +1271,11 @@ def _counter_deltas(filename, name, counters):
     until there are two samples, after a counter went backwards and on any SQLite
     error. `seconds` is the time between the two samples and may be zero, for two runs
     within the same second.
+
+    With `lookback` (seconds), the samples of the window are kept, plus the newest one
+    before it as the baseline, and `deltas` adds up the increases between consecutive
+    samples. A pair whose counter went backwards is a reset and adds nothing, so a
+    restart within the window does not hide what happened before or after it.
     """
     ok, conn = connect(filename=filename)
     if not ok:
@@ -1298,7 +1303,8 @@ def _counter_deltas(filename, name, counters):
         return None
     create_index(conn, 'name')
 
-    row = {'name': name, 'timestamp': time.now()}
+    now = time.now()
+    row = {'name': name, 'timestamp': now}
     for col, column in columns.items():
         row[column] = counters[col]
     # Pass `delete_db_on_operational_error=False` so a schema mismatch leaves
@@ -1334,19 +1340,29 @@ def _counter_deltas(filename, name, counters):
     # file under different names would leave each other with a single row, and a delta needs
     # two. Prune per name instead. The `rowid DESC` tie-break keeps the pair deterministic when
     # two samples share a timestamp, which `cut()` got from ordering by `rowid` alone.
+    # With `lookback`, the samples within the window survive as well, and the newest one
+    # before it stays as the baseline the first increase in the window is measured from.
+    cutoff = now - lookback if lookback else now + 1
     delete(
         conn,
         """
         DELETE FROM perfdata
         WHERE name = :name
+          AND timestamp < :cutoff
           AND rowid NOT IN (
             SELECT rowid FROM perfdata
             WHERE name = :name
             ORDER BY timestamp DESC, rowid DESC
             LIMIT 2
+          )
+          AND rowid NOT IN (
+            SELECT rowid FROM perfdata
+            WHERE name = :name AND timestamp < :cutoff
+            ORDER BY timestamp DESC, rowid DESC
+            LIMIT 1
           );
         """,
-        {'name': name},
+        {'cutoff': cutoff, 'name': name},
     )
     commit(conn)
 
@@ -1367,6 +1383,13 @@ def _counter_deltas(filename, name, counters):
     # Keyed by the caller's counter names, not by the sanitized column names, so the caller reads
     # the result back with the keys it passed in.
     deltas = {}
+    if lookback:
+        for col, column in columns.items():
+            deltas[col] = sum(
+                max(newer[column] - older[column], 0)
+                for newer, older in zip(rows, rows[1:])
+            )
+        return deltas, rows[0]['timestamp'] - rows[-1]['timestamp']
     for col, column in columns.items():
         delta = rows[0][column] - rows[1][column]
         if delta < 0:
@@ -1376,16 +1399,21 @@ def _counter_deltas(filename, name, counters):
     return deltas, rows[0]['timestamp'] - rows[1]['timestamp']
 
 
-def deltas(filename, name, counters):
+def deltas(filename, name, counters, lookback=None):
     """
     Persist cumulative counters in a local SQLite cache and return how far each of
-    them moved since the previous run.
+    them moved since the previous run, or within the last `lookback` seconds.
 
     The sibling of `per_second_deltas()`, for a counter whose increase is the finding
     itself, a retransmission or an error, and reads as "3 since the last check" rather
     than as a rate. Same cache, same rules: the table schema follows the keys of
-    `counters`, two samples are kept per `name`, and a counter that went backwards
-    counts as a reset.
+    `counters`, two samples are kept per `name` (those of the window with `lookback`),
+    and a counter that went backwards counts as a reset.
+
+    An increase is seen by a single run only and is gone on the next one, so a consumer
+    that reacts to it, and is called again a few seconds later, loses it at once.
+    `lookback` keeps it for a time window: the samples within the window are kept, and
+    their increases are added up.
 
     Parameters
     ----------
@@ -1398,14 +1426,21 @@ def deltas(filename, name, counters):
     counters : dict[str, int]
         Mapping from counter name to cumulative counter value. Characters outside
         `[a-zA-Z0-9_]` are stripped for the database column.
+    lookback : int, optional
+        Time window in seconds. The increases of all samples within it are added up,
+        measured from the newest sample before the window, which therefore covers up to
+        one run more. A counter that went backwards in between adds nothing for that
+        step, instead of returning None. `None` or `0` means the increase since the
+        previous run. Defaults to `None`.
 
     Returns
     -------
     dict[str, int]
         `{counter_name: increase}` on success.
     None
-        fewer than 2 samples recorded yet, counter reset detected (delta < 0), or any
-        SQLite operation failed.
+        fewer than 2 samples recorded yet, counter reset detected (delta < 0, only
+        without `lookback`), `lookback` is not a non-negative integer, or any SQLite
+        operation failed.
 
     Examples
     --------
@@ -1416,8 +1451,20 @@ def deltas(filename, name, counters):
     ... )
     >>> moved  # on a later run
     {'ops': 52, 'retrans': 7}
+
+    >>> lib.db_sqlite.deltas(
+    ...     'linuxfabrik-monitoring-plugins-app.db',
+    ...     'app',
+    ...     {'crashes': 3},
+    ...     lookback=600,
+    ... )  # 2 crashes 8 minutes ago, 1 now, none in between
+    {'crashes': 3}
     """
-    result = _counter_deltas(filename, name, counters)
+    if lookback is not None and (
+        isinstance(lookback, bool) or not isinstance(lookback, int) or lookback < 0
+    ):
+        return None
+    result = _counter_deltas(filename, name, counters, lookback=lookback)
     if result is None:
         return None
     return result[0]

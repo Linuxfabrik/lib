@@ -1216,6 +1216,66 @@ class TestDeltas(unittest.TestCase):
         db.deltas('lftest-deltas-reset.db', '/mnt/a', {'retrans': 5})
         self.assertIsNone(db.deltas('lftest-deltas-reset.db', '/mnt/a', {'retrans': 0}))
 
+    def _run_at(self, filename, samples, lookback):
+        """Run `(timestamp, value)` samples on a fixed clock, return the last result."""
+        saved_now = db.time.now
+        try:
+            for timestamp, value in samples:
+                db.time.now = lambda timestamp=timestamp: timestamp
+                result = db.deltas(filename, 'x', {'crashes': value}, lookback=lookback)
+        finally:
+            db.time.now = saved_now
+        return result
+
+    def test_lookback_adds_up_the_increases_of_the_window(self):
+        # 2 crashes at 1100, none at 1200, 1 at 1300: a single run sees only 1
+        samples = [(1000, 0), (1100, 2), (1200, 2), (1300, 3)]
+        self.assertEqual(
+            self._run_at('lftest-deltas-lb.db', samples, None), {'crashes': 1}
+        )
+        self.assertEqual(
+            self._run_at('lftest-deltas-lb2.db', samples, 250), {'crashes': 3}
+        )
+
+    def test_lookback_drops_what_left_the_window(self):
+        samples = [(1000, 0), (1100, 2), (1300, 3), (1700, 3)]
+        self.assertEqual(
+            self._run_at('lftest-deltas-lb-old.db', samples, 250), {'crashes': 0}
+        )
+
+    def test_lookback_skips_a_reset_instead_of_returning_none(self):
+        # 2 before the restart at 1200, 1 after it
+        samples = [(1000, 5), (1100, 7), (1200, 1), (1300, 2)]
+        self.assertEqual(
+            self._run_at('lftest-deltas-lb-reset.db', samples, 600), {'crashes': 3}
+        )
+
+    def test_lookback_zero_is_the_increase_since_the_previous_run(self):
+        samples = [(1000, 0), (1100, 2), (1200, 3)]
+        self.assertEqual(
+            self._run_at('lftest-deltas-lb-zero.db', samples, 0), {'crashes': 1}
+        )
+
+    def test_lookback_rejects_what_is_no_non_negative_integer(self):
+        for lookback in (-1, 1.5, '600', True, [600]):
+            with self.subTest(lookback=lookback):
+                self.assertIsNone(
+                    db.deltas('lftest-deltas-lb-bad.db', 'x', {'c': 1}, lookback)
+                )
+
+    def test_lookback_first_run_returns_none(self):
+        self.assertIsNone(self._run_at('lftest-deltas-lb-first.db', [(1000, 4)], 600))
+
+    def test_lookback_keeps_the_window_bounded(self):
+        # every sample older than the window but the baseline is pruned
+        samples = [(t, t // 100) for t in range(1000, 3000, 100)]
+        self._run_at('lftest-deltas-lb-prune.db', samples, 250)
+        ok, conn = db.connect(filename='lftest-deltas-lb-prune.db')
+        self.assertTrue(ok)
+        ok, rows = db.select(conn, 'SELECT timestamp FROM perfdata ORDER BY timestamp')
+        db.close(conn)
+        self.assertEqual([row['timestamp'] for row in rows], [2600, 2700, 2800, 2900])
+
 
 class TestPerSecondDeltas(unittest.TestCase):
     """per_second_deltas(): None until two samples, then per-second rates."""
