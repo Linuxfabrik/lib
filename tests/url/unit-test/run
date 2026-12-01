@@ -268,6 +268,66 @@ class TestSplitBasicAuth(unittest.TestCase):
         self.assertNotIn('secret', u)
 
 
+class TestSplitBasicAuthPassword(unittest.TestCase):
+    """`password` fills in what a URL with a user but no password leaves open."""
+
+    @staticmethod
+    def _decoded(headers):
+        return base64.b64decode(headers['Authorization'].split()[1]).decode()
+
+    def test_fills_in_a_missing_password(self):
+        u, h = url.split_basic_auth(
+            'https://alice@example.com/path', password='linuxfabrik'
+        )
+        self.assertEqual(u, 'https://example.com/path')
+        self.assertEqual(self._decoded(h), 'alice:linuxfabrik')
+
+    def test_a_password_in_the_url_is_kept(self):
+        _, h = url.split_basic_auth(
+            'https://alice:secret@example.com/path', password='linuxfabrik'
+        )
+        self.assertEqual(self._decoded(h), 'alice:secret')
+
+    def test_an_empty_password_in_the_url_is_kept(self):
+        _, h = url.split_basic_auth('https://alice:@example.com/path', password='x')
+        self.assertEqual(self._decoded(h), 'alice:')
+
+    def test_no_user_means_no_header(self):
+        self.assertEqual(
+            url.split_basic_auth('https://example.com/path', password='linuxfabrik'),
+            ('https://example.com/path', {}),
+        )
+
+    def test_is_taken_as_it_is(self):
+        # spaces and an `@` are part of a password, not something to unquote
+        _, h = url.split_basic_auth(
+            'https://alice@example.com/path', password=' p@ss%20 '
+        )
+        self.assertEqual(self._decoded(h), 'alice: p@ss%20 ')
+
+    def test_an_empty_string_is_an_empty_password(self):
+        _, h = url.split_basic_auth('https://alice@example.com/path', password='')
+        self.assertEqual(self._decoded(h), 'alice:')
+
+    def test_anything_but_a_string_is_ignored(self):
+        for value in (None, 5, b'linuxfabrik', ['linuxfabrik'], True):
+            with self.subTest(value=value):
+                _, h = url.split_basic_auth(
+                    'https://alice@example.com/path', password=value
+                )
+                self.assertEqual(self._decoded(h), 'alice:')
+
+    def test_never_leaks_into_the_returned_url(self):
+        u, _ = url.split_basic_auth(
+            'https://alice@example.com/path', password='linuxfabrik'
+        )
+        self.assertNotIn('linuxfabrik', u)
+
+    def test_an_unreadable_host_is_left_as_it_is(self):
+        value = 'http://user@[::1/x'
+        self.assertEqual(url.split_basic_auth(value, password='x'), (value, {}))
+
+
 class TestSplitBasicAuthHost(unittest.TestCase):
     def test_ipv6_keeps_its_brackets(self):
         # rebuilding the host from `hostname` dropped them, and fetch() then read

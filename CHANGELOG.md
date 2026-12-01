@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 * openmetrics.py: `fetch()` reads a `/metrics` endpoint in the format it answers with, `get_sum()` adds up a metric across its labels
 * redfish.py: `get_chassis()` and `get_systems()` return `Status_Conditions`, the reasons a resource gives for its health
 * systemd.py: why a unit failed (`failure_reason()`, `get_failure_reasons()`), the last lines it wrote to the journal (`get_log_lines()`) and the command that shows the rest (`journalctl_command()`)
+* url.py: `split_basic_auth()` takes `password`, for a URL that names only the user
 
 
 ### Changed

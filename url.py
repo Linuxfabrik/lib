@@ -11,7 +11,7 @@
 """Get for example HTML or JSON from an URL."""
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026102401'
+__version__ = '2026120101'
 
 import base64
 import collections.abc
@@ -1901,7 +1901,7 @@ def server_product(response_header):
     return banner.partition('/')[0].strip().lower() or None
 
 
-def split_basic_auth(url):
+def split_basic_auth(url, password=None):
     """Extract userinfo from `url` and return a `(url, headers)` tuple.
 
     The returned URL has any `user[:password]@` prefix stripped from
@@ -1919,6 +1919,11 @@ def split_basic_auth(url):
     ----------
     url : str
         The URL, with or without a `user[:password]@` prefix in its netloc.
+    password : str, optional
+        The password for a URL that names a user but no password, so the password
+        can come from a file instead of a URL that shows up in configuration and in
+        the process list. A password in the URL is kept. Ignored for a URL without a
+        user, and for anything that is not a string.
 
     Returns
     -------
@@ -1936,6 +1941,10 @@ def split_basic_auth(url):
     'https://example.com/path'
     >>> h
     {'Authorization': 'Basic YWxpY2U6bGludXhmYWJyaWs='}
+
+    >>> u, h = split_basic_auth('https://alice@example.com/', password='linuxfabrik')
+    >>> h
+    {'Authorization': 'Basic YWxpY2U6bGludXhmYWJyaWs='}
     """
     try:
         parsed = urllib.parse.urlparse(url)
@@ -1949,7 +1958,8 @@ def split_basic_auth(url):
         return url, {}
 
     user = urllib.parse.unquote(parsed.username)
-    password = urllib.parse.unquote(parsed.password or '')
+    if parsed.password is not None or not isinstance(password, str):
+        password = urllib.parse.unquote(parsed.password or '')
     token = txt.to_text(base64.b64encode(txt.to_bytes(f'{user}:{password}')))
 
     # Everything after the last `@` is host and port exactly as given: rebuilding them
