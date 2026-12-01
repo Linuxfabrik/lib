@@ -11,7 +11,7 @@
 """This library parses data returned from the Redfish API."""
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026102401'
+__version__ = '2026120101'
 
 import atexit
 import base64
@@ -1794,6 +1794,63 @@ def _nested(redfish, path):
     return ref if isinstance(ref, (str, int, float)) else ''
 
 
+def _status_conditions(redfish):
+    """
+    Return the conditions a Redfish resource reports in `Status.Conditions`.
+
+    `Status.Conditions` (Resource v1.11.0 and later) says why the health of a resource
+    is not OK. Each condition becomes a dict with `Message` and `Severity`. The text
+    comes from the remote system, so it is reduced to one line: a line break in it
+    could otherwise pass for further lines of the caller's output. A condition without
+    `Message` falls back to its `MessageId`, one without either is dropped.
+
+    Verified against real responses: iLO 5 v2.12 and iLO 6 v1.54 send no conditions,
+    iDRAC 9 v7.20 and iDRAC 10 v1.10 to v1.30 none on their own chassis, an empty list
+    on the NVIDIA HGX chassis of an XE9712, and filled ones on that XE9712's system.
+
+    Parameters
+    ----------
+    redfish : dict
+        The Redfish resource.
+
+    Returns
+    -------
+    list of dict
+        One dict per condition, with `Message` (`str`) and `Severity` (`str`, e.g.
+        "Warning", `''` if not given).
+
+    Examples
+    --------
+    >>> condition = {'Message': 'Fan 2\\nfailed.', 'Severity': 'Critical'}
+    >>> _status_conditions({'Status': {'Conditions': [condition]}})
+    [{'Message': 'Fan 2 failed.', 'Severity': 'Critical'}]
+    >>> _status_conditions({'Status': None})
+    []
+    """
+    status = redfish.get('Status') if isinstance(redfish, dict) else None
+    conditions = status.get('Conditions') if isinstance(status, dict) else None
+    if not isinstance(conditions, list):
+        return []
+    result = []
+    for condition in conditions:
+        if not isinstance(condition, dict):
+            continue
+        text = condition.get('Message') or condition.get('MessageId')
+        if not isinstance(text, str):
+            continue
+        text = ' '.join(text.split())
+        if not text:
+            continue
+        severity = condition.get('Severity')
+        result.append(
+            {
+                'Message': text,
+                'Severity': severity if isinstance(severity, str) else '',
+            }
+        )
+    return result
+
+
 def get_chassis(redfish):
     """
     Extract chassis information from a Redfish API response.
@@ -1826,6 +1883,9 @@ def get_chassis(redfish):
         - **Status_State** (`str`): The state of the chassis (e.g., "Enabled").
         - **Status_Health** (`str`): The health status of the chassis (e.g., "OK").
         - **Status_HealthRollup** (`str`): The health rollup status of the chassis (e.g., "OK").
+        - **Status_Conditions** (`list`): Why the health is not OK, as far as the chassis
+          says so: one dict with `Message` and `Severity` per condition, see
+          `_status_conditions()`. Empty if the chassis reports none.
         - **Thermal_@odata.id** (`str`): The OData ID of the legacy Thermal resource.
 
         A link is an empty string when the chassis does not advertise it. Some
@@ -1846,6 +1906,7 @@ def get_chassis(redfish):
     data = {key: redfish.get(key, '') for key in CHASSIS_KEYS}
     for out_key, path in CHASSIS_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
+    data['Status_Conditions'] = _status_conditions(redfish)
     return data
 
 
@@ -2806,6 +2867,9 @@ def get_systems(redfish):
         - `Status_State`: The system's status state (e.g., "Enabled").
         - `Status_Health`: The system's health status (e.g., "OK").
         - `Status_HealthRollup`: The rollup health status of the system.
+        - `Status_Conditions`: Why the health is not OK, as far as the system says so:
+          one dict with `Message` and `Severity` per condition, see
+          `_status_conditions()`. Empty if the system reports none.
 
     Examples
     --------
@@ -2829,6 +2893,7 @@ def get_systems(redfish):
 
     for out_key, path in SYSTEMS_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
+    data['Status_Conditions'] = _status_conditions(redfish)
 
     return data
 

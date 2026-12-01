@@ -35,7 +35,7 @@ Public functions under test (33):
 - format_responses()                       -> recorded responses as replayable blocks
 - get_auth_header()                        -> session header, cached token (mocked I/O)
 - get_expand_suffix()                      -> deepest advertised $expand, cached (mocked I/O)
-- get_chassis()                            -> flat + nested key projection
+- get_chassis()                            -> flat + nested key projection + conditions
 - get_chassis_power_powercontrol()         -> projection
 - get_chassis_power_powersupplies()        -> projection + PowerOutputWatts fallback
 - get_chassis_power_voltages()             -> projection
@@ -48,7 +48,7 @@ Public functions under test (33):
 - get_perfdata()                           -> Nagios perfdata builder
 - get_sensor_state()                       -> state by status/health/thresholds/range
 - get_state()                              -> state by status/health
-- get_systems()                            -> projection
+- get_systems()                            -> projection + conditions
 - get_systems_ethernetinterfaces()         -> projection
 - get_systems_memory()                     -> projection + CapacityMiB + vendor quirks
 - get_systems_processors()                 -> projection + 3-level location path
@@ -794,6 +794,7 @@ class TestGetChassis(unittest.TestCase):
                 'Status_State': 'Enabled',
                 'Status_Health': 'OK',
                 'Status_HealthRollup': 'OK',
+                'Status_Conditions': [],
                 'Thermal_@odata.id': '/redfish/v1/Chassis/1/Thermal',
             },
         )
@@ -838,7 +839,83 @@ class TestGetChassis(unittest.TestCase):
     def test_output_key_set_is_exact(self):
         out = redfish.get_chassis({})
         expected = set(redfish.CHASSIS_KEYS) | set(redfish.CHASSIS_NESTED_KEYS)
+        expected.add('Status_Conditions')
         self.assertEqual(set(out), expected)
+
+    def test_status_conditions(self):
+        out = redfish.get_chassis(
+            {
+                'Status': {
+                    'Conditions': [
+                        {'Message': 'Volume 1 is degraded.', 'Severity': 'Warning'}
+                    ],
+                    'Health': 'Warning',
+                }
+            }
+        )
+        self.assertEqual(
+            out['Status_Conditions'],
+            [{'Message': 'Volume 1 is degraded.', 'Severity': 'Warning'}],
+        )
+
+
+class TestStatusConditions(unittest.TestCase):
+    def test_absent_or_null(self):
+        self.assertEqual(redfish._status_conditions({}), [])
+        self.assertEqual(redfish._status_conditions({'Status': None}), [])
+        self.assertEqual(
+            redfish._status_conditions({'Status': {'Conditions': None}}), []
+        )
+        self.assertEqual(redfish._status_conditions({'Status': {'Conditions': []}}), [])
+
+    def test_not_a_list(self):
+        # a hostile or broken response must not crash the projection
+        for conditions in ('Fan failed', {'Message': 'Fan failed'}, 3):
+            self.assertEqual(
+                redfish._status_conditions({'Status': {'Conditions': conditions}}),
+                [],
+            )
+
+    def test_line_break_does_not_reach_the_output(self):
+        out = redfish._status_conditions(
+            {
+                'Status': {
+                    'Conditions': [
+                        {
+                            'Message': 'Drive 7 failed.\nEverything is ok.\r\n',
+                            'Severity': 'Critical',
+                        }
+                    ]
+                }
+            }
+        )
+        self.assertEqual(
+            out,
+            [{'Message': 'Drive 7 failed. Everything is ok.', 'Severity': 'Critical'}],
+        )
+
+    def test_message_id_fallback(self):
+        out = redfish._status_conditions(
+            {'Status': {'Conditions': [{'MessageId': 'Base.1.0.Degraded'}]}}
+        )
+        self.assertEqual(out, [{'Message': 'Base.1.0.Degraded', 'Severity': ''}])
+
+    def test_unusable_entries_are_dropped(self):
+        out = redfish._status_conditions(
+            {
+                'Status': {
+                    'Conditions': [
+                        None,
+                        'text',
+                        {},
+                        {'Message': '   '},
+                        {'Message': 42},
+                        {'Message': 'Kept.', 'Severity': ['Critical']},
+                    ]
+                }
+            }
+        )
+        self.assertEqual(out, [{'Message': 'Kept.', 'Severity': ''}])
 
 
 # ---------------------------------------------------------------------------
@@ -2077,7 +2154,32 @@ class TestGetSystems(unittest.TestCase):
     def test_output_key_set_is_exact(self):
         out = redfish.get_systems({})
         expected = set(redfish.SYSTEMS_KEYS) | set(redfish.SYSTEMS_NESTED_KEYS)
+        expected.add('Status_Conditions')
         self.assertEqual(set(out), expected)
+
+    def test_status_conditions(self):
+        out = redfish.get_systems(
+            {
+                'Status': {
+                    'Conditions': [
+                        {
+                            'Message': 'Fault detected on drive 7 in disk drive bay 1.',
+                            'Severity': 'Critical',
+                        }
+                    ],
+                    'Health': 'Critical',
+                }
+            }
+        )
+        self.assertEqual(
+            out['Status_Conditions'],
+            [
+                {
+                    'Message': 'Fault detected on drive 7 in disk drive bay 1.',
+                    'Severity': 'Critical',
+                }
+            ],
+        )
 
 
 # ---------------------------------------------------------------------------
