@@ -2318,7 +2318,7 @@ class TestGetSystems(unittest.TestCase):
         out = redfish.get_systems({})
         expected = set(redfish.SYSTEMS_KEYS) | set(redfish.SYSTEMS_NESTED_KEYS)
         expected.add('Status_Conditions')
-        expected.add('Oem_Hpe_AggregateHealthStatus')
+        expected.add('Subsystem_Health')
         self.assertEqual(set(out), expected)
 
     def test_hpe_aggregate_health(self):
@@ -2342,17 +2342,25 @@ class TestGetSystems(unittest.TestCase):
                 }
             }
         }
-        out = redfish.get_systems(body)['Oem_Hpe_AggregateHealthStatus']
+        out = redfish.get_systems(body)['Subsystem_Health']
         self.assertEqual(
             out,
             [
-                {'Name': 'BIOS/Hardware Health', 'Health': 'Warning'},
-                {'Name': 'Fan Redundancy', 'Health': 'OK'},
-                {'Name': 'Fans', 'Health': 'OK'},
-                {'Name': 'Network', 'Health': 'Warning'},
-                {'Name': 'Power Supplies', 'Health': 'OK'},
-                {'Name': 'Power Supply Redundancy', 'Health': 'Warning'},
-                {'Name': 'Smart Storage Energy Pack', 'Health': 'OK'},
+                {
+                    'Name': 'BIOS/Hardware Health',
+                    'Health': 'Warning',
+                    'Value': 'Warning',
+                },
+                {'Name': 'Fan Redundancy', 'Health': 'OK', 'Value': 'Redundant'},
+                {'Name': 'Fans', 'Health': 'OK', 'Value': 'OK'},
+                {'Name': 'Network', 'Health': 'Warning', 'Value': 'Warning'},
+                {'Name': 'Power Supplies', 'Health': 'OK', 'Value': 'OK'},
+                {
+                    'Name': 'Power Supply Redundancy',
+                    'Health': 'Warning',
+                    'Value': 'FailedRedundant',
+                },
+                {'Name': 'Smart Storage Energy Pack', 'Health': 'OK', 'Value': 'OK'},
             ],
         )
 
@@ -2367,7 +2375,7 @@ class TestGetSystems(unittest.TestCase):
                 }
             }
         }
-        self.assertEqual(redfish.get_systems(body)['Oem_Hpe_AggregateHealthStatus'], [])
+        self.assertEqual(redfish.get_systems(body)['Subsystem_Health'], [])
 
     def test_hpe_aggregate_health_redundancy_values(self):
         for value, health in (
@@ -2378,8 +2386,8 @@ class TestGetSystems(unittest.TestCase):
         ):
             body = {'Oem': {'Hpe': {'AggregateHealthStatus': {'FanRedundancy': value}}}}
             self.assertEqual(
-                redfish.get_systems(body)['Oem_Hpe_AggregateHealthStatus'],
-                [{'Name': 'Fan Redundancy', 'Health': health}],
+                redfish.get_systems(body)['Subsystem_Health'],
+                [{'Name': 'Fan Redundancy', 'Health': health, 'Value': value}],
             )
 
     def test_hpe_aggregate_health_unknown_member_and_null(self):
@@ -2396,8 +2404,14 @@ class TestGetSystems(unittest.TestCase):
             }
         }
         self.assertEqual(
-            redfish.get_systems(body)['Oem_Hpe_AggregateHealthStatus'],
-            [{'Name': 'Graphics Processors', 'Health': 'Critical'}],
+            redfish.get_systems(body)['Subsystem_Health'],
+            [
+                {
+                    'Name': 'Graphics Processors',
+                    'Health': 'Critical',
+                    'Value': 'Critical',
+                }
+            ],
         )
 
     def test_hpe_aggregate_health_absent_or_malformed(self):
@@ -2405,12 +2419,56 @@ class TestGetSystems(unittest.TestCase):
             {},
             {'Oem': None},
             {'Oem': {'Dell': {}}},
+            {'Oem': {'Dell': {'DellSystem': None}}},
+            {'Oem': {'Dell': {'DellSystem': ['x']}}},
             {'Oem': {'Hpe': {'AggregateHealthStatus': None}}},
             {'Oem': {'Hpe': {'AggregateHealthStatus': ['x']}}},
         ):
-            self.assertEqual(
-                redfish.get_systems(body)['Oem_Hpe_AggregateHealthStatus'], []
-            )
+            self.assertEqual(redfish.get_systems(body)['Subsystem_Health'], [])
+
+    def test_dell_rollup_health(self):
+        # shape of the iDRAC9 6.10 ComputerSystem of a PowerEdge XR8620t whose second
+        # power supply is missing (redfish_ctl corpus)
+        body = {
+            'Oem': {
+                'Dell': {
+                    'DellSystem': {
+                        'BatteryRollupStatus': 'OK',
+                        'CMCRollupStatus': None,
+                        'CPURollupStatus': 'OK',
+                        'IntrusionRollupStatus': 'Unknown',
+                        'LicensingRollupStatus': 'Degraded',
+                        'PSRollupStatus': 'Error',
+                        'SELRollupStatus': ' Error ',
+                        'SystemHealthRollupStatus': 'Error',
+                    }
+                }
+            }
+        }
+        self.assertEqual(
+            redfish.get_systems(body)['Subsystem_Health'],
+            [
+                {'Name': 'Batteries', 'Health': 'OK', 'Value': 'OK'},
+                {'Name': 'CPUs', 'Health': 'OK', 'Value': 'OK'},
+                {'Name': 'Licensing', 'Health': 'Warning', 'Value': 'Degraded'},
+                {'Name': 'Power Supplies', 'Health': 'Critical', 'Value': 'Error'},
+                {'Name': 'System Event Log', 'Health': 'Critical', 'Value': 'Error'},
+            ],
+        )
+
+    def test_dell_rollup_health_unexpected_values(self):
+        body = {
+            'Oem': {
+                'Dell': {
+                    'DellSystem': {
+                        'FanRollupStatus': 'Warning',
+                        'PSRollupStatus': 3,
+                        'VoltRollupStatus': '',
+                    }
+                }
+            }
+        }
+        self.assertEqual(redfish.get_systems(body)['Subsystem_Health'], [])
 
     def test_padded_and_null_strings(self):
         # HPE iLO 5 pads the processor model, null fields read as empty

@@ -11,7 +11,7 @@
 """This library parses data returned from the Redfish API."""
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026120301'
+__version__ = '2026120302'
 
 import atexit
 import base64
@@ -230,6 +230,40 @@ CHASSIS_VOLTAGE_KEYS = (
 CHASSIS_VOLTAGE_NESTED_KEYS = {
     'Status_State': ('Status', 'State'),
     'Status_Health': ('Status', 'Health'),
+}
+
+# Dell iDRAC sums up the health of a system per subsystem in the `*RollupStatus` fields
+# of `Oem.Dell.DellSystem` of the ComputerSystem. The standard `Status.Health` only says
+# that one of them is not OK. The schema defines `OK`, `Degraded`, `Error` and `Unknown`
+# for 15 of them (the `DellSystem` definitions on downloads.dell.com, verified
+# 2026-12-03): `Error` counts as "Critical", `Degraded` as "Warning"; `Unknown`, `null`
+# ("sensor not supported") and any other value are left out. Of the 19 fields of
+# DellSystem v1.4.0, `SystemHealthRollupStatus` is left out as the summary of all
+# others; `CMCRollupStatus`, `CoolingRollupStatus` and `IDSDMRedundancyStatus`, whose
+# values the schema does not define, are evaluated as far as they use the same ones.
+# Observed in iDRAC9 6.00 to 7.20 and iDRAC10 1.10 to 1.30 responses; a
+# PowerEdge XR8620t that is Critical sends `PSRollupStatus: Error` for a power supply
+# reported `Absent` with health Critical.
+DELL_ROLLUP_HEALTH = {'Degraded': 'Warning', 'Error': 'Critical', 'OK': 'OK'}
+DELL_ROLLUP_LABELS = {
+    'BatteryRollupStatus': 'Batteries',
+    'CMCRollupStatus': 'CMC',
+    'CPURollupStatus': 'CPUs',
+    'CoolingRollupStatus': 'Cooling',
+    'CurrentRollupStatus': 'Current',
+    'FanRollupStatus': 'Fans',
+    'IDSDMRedundancyStatus': 'IDSDM Redundancy',
+    'IDSDMRollupStatus': 'IDSDM',
+    'IntrusionRollupStatus': 'Intrusion',
+    'LicensingRollupStatus': 'Licensing',
+    'PSRollupStatus': 'Power Supplies',
+    'SDCardRollupStatus': 'SD Card',
+    'SELRollupStatus': 'System Event Log',
+    'StorageRollupStatus': 'Storage',
+    'SysMemPrimaryStatus': 'Memory',
+    'TempRollupStatus': 'Temperatures',
+    'TempStatisticsRollupStatus': 'Temperature Statistics',
+    'VoltRollupStatus': 'Voltages',
 }
 
 ETHERNET_KEYS = (
@@ -1947,7 +1981,8 @@ def _hpe_aggregate_health(redfish):
     list of dict
         One dict per subsystem, sorted by label, with `Name` (the label of the iLO web
         interface, e.g. "BIOS/Hardware Health") and `Health` ("OK", "Warning" or
-        "Critical", as sent). Empty if the system is not an HPE one.
+        "Critical", as sent) and `Value` (the value as sent, e.g. "FailedRedundant"
+        for a redundancy). Empty if the system is not an HPE one.
 
     Examples
     --------
@@ -1963,8 +1998,9 @@ def _hpe_aggregate_health(redfish):
     ...         }
     ...     }
     ... )
-    [{'Name': 'Network', 'Health': 'Warning'},
-     {'Name': 'Power Supply Redundancy', 'Health': 'Warning'}]
+    [{'Name': 'Network', 'Health': 'Warning', 'Value': 'Warning'},
+     {'Name': 'Power Supply Redundancy', 'Health': 'Warning',
+      'Value': 'FailedRedundant'}]
     """
     aggregate = redfish.get('Oem') if isinstance(redfish, dict) else None
     for step in ('Hpe', 'AggregateHealthStatus'):
@@ -1977,8 +2013,10 @@ def _hpe_aggregate_health(redfish):
             continue
         if isinstance(value, dict):
             health = _nested(value, ('Status', 'Health'))
+            shown = health
         elif key.endswith('Redundancy') and isinstance(value, str):
-            health = 'Warning' if value.strip() == 'FailedRedundant' else 'OK'
+            shown = value.strip()
+            health = 'Warning' if shown == 'FailedRedundant' else 'OK'
         else:
             continue
         if not isinstance(health, str) or not health:
@@ -1987,7 +2025,50 @@ def _hpe_aggregate_health(redfish):
         if label is None:
             # a member HPE adds later: "LiquidCooling" -> "Liquid Cooling"
             label = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', str(key))
-        result.append({'Name': label, 'Health': health})
+        result.append({'Name': label, 'Health': health, 'Value': shown})
+    return sorted(result, key=lambda item: item['Name'])
+
+
+def _dell_rollup_health(redfish):
+    """
+    Return the per-subsystem health Dell iDRAC reports for a system.
+
+    See `DELL_ROLLUP_LABELS` and `DELL_ROLLUP_HEALTH` for the fields, their labels and
+    how a value maps onto a health.
+
+    Parameters
+    ----------
+    redfish : dict
+        The ComputerSystem resource.
+
+    Returns
+    -------
+    list of dict
+        One dict per subsystem, sorted by label, with `Name` (e.g. "Power Supplies"),
+        `Health` ("OK", "Warning" or "Critical") and `Value` (as sent, e.g. "Error").
+        Empty if the system is not a Dell one.
+
+    Examples
+    --------
+    >>> _dell_rollup_health(
+    ...     {'Oem': {'Dell': {'DellSystem': {'PSRollupStatus': 'Error'}}}}
+    ... )
+    [{'Name': 'Power Supplies', 'Health': 'Critical', 'Value': 'Error'}]
+    """
+    rollups = redfish.get('Oem') if isinstance(redfish, dict) else None
+    for step in ('Dell', 'DellSystem'):
+        rollups = rollups.get(step) if isinstance(rollups, dict) else None
+    if not isinstance(rollups, dict):
+        return []
+    result = []
+    for key, label in DELL_ROLLUP_LABELS.items():
+        value = rollups.get(key)
+        if not isinstance(value, str):
+            continue
+        health = DELL_ROLLUP_HEALTH.get(value.strip())
+        if health is None:
+            continue
+        result.append({'Name': label, 'Health': health, 'Value': value.strip()})
     return sorted(result, key=lambda item: item['Name'])
 
 
@@ -3059,9 +3140,10 @@ def get_systems(redfish):
         - `Status_Conditions`: Why the health is not OK, as far as the system says so:
           one dict with `Message` and `Severity` per condition, see
           `_status_conditions()`. Empty if the system reports none.
-        - `Oem_Hpe_AggregateHealthStatus`: The health HPE iLO reports per subsystem
-          ("BIOS/Hardware Health", "Network", ...): one dict with `Name` and `Health`
-          per subsystem, see `_hpe_aggregate_health()`. Empty on other vendors.
+        - `Subsystem_Health`: The health HPE iLO or Dell iDRAC reports per subsystem
+          ("BIOS/Hardware Health", "Power Supplies", ...): one dict with `Name`,
+          `Health` and `Value` per subsystem, see `_hpe_aggregate_health()` and
+          `_dell_rollup_health()`. Empty on other vendors.
 
     Examples
     --------
@@ -3086,7 +3168,9 @@ def get_systems(redfish):
     for out_key, path in SYSTEMS_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
     data['Status_Conditions'] = _status_conditions(redfish)
-    data['Oem_Hpe_AggregateHealthStatus'] = _hpe_aggregate_health(redfish)
+    data['Subsystem_Health'] = _hpe_aggregate_health(redfish) + _dell_rollup_health(
+        redfish
+    )
 
     return data
 
