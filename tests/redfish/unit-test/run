@@ -48,7 +48,7 @@ Public functions under test (33):
 - get_perfdata()                           -> Nagios perfdata builder
 - get_sensor_state()                       -> state by status/health/thresholds/range
 - get_state()                              -> state by status/health
-- get_systems()                            -> projection + conditions
+- get_systems()                            -> projection + conditions + HPE aggregate health
 - get_systems_ethernetinterfaces()         -> projection
 - get_systems_memory()                     -> projection + CapacityMiB + vendor quirks
 - get_systems_processors()                 -> projection + 3-level location path
@@ -795,6 +795,7 @@ class TestGetChassis(unittest.TestCase):
                 'Status_Health': 'OK',
                 'Status_HealthRollup': 'OK',
                 'Status_Conditions': [],
+                'Links_ComputerSystems': [],
                 'Thermal_@odata.id': '/redfish/v1/Chassis/1/Thermal',
             },
         )
@@ -815,6 +816,30 @@ class TestGetChassis(unittest.TestCase):
         self.assertEqual(out['Status_Health'], '')
         self.assertEqual(out['Status_HealthRollup'], '')
         self.assertEqual(out['Sensors_@odata.id'], '')
+
+    def test_links_computer_systems(self):
+        out = redfish.get_chassis(
+            {
+                'Links': {
+                    'ComputerSystems': [
+                        {'@odata.id': '/redfish/v1/Systems/1'},
+                        {'@odata.id': 7},
+                        'x',
+                        {},
+                    ]
+                }
+            }
+        )
+        self.assertEqual(out['Links_ComputerSystems'], ['/redfish/v1/Systems/1'])
+
+    def test_links_computer_systems_absent_or_malformed(self):
+        for body in (
+            {},
+            {'Links': None},
+            {'Links': {'ComputerSystems': None}},
+            {'Links': {'ComputerSystems': {'@odata.id': '/redfish/v1/Systems/1'}}},
+        ):
+            self.assertEqual(redfish.get_chassis(body)['Links_ComputerSystems'], [])
 
     def test_unadvertised_links_are_blank(self):
         # An HPE storage backplane advertises neither Thermal nor Power, but iLO 6
@@ -840,6 +865,7 @@ class TestGetChassis(unittest.TestCase):
         out = redfish.get_chassis({})
         expected = set(redfish.CHASSIS_KEYS) | set(redfish.CHASSIS_NESTED_KEYS)
         expected.add('Status_Conditions')
+        expected.add('Links_ComputerSystems')
         self.assertEqual(set(out), expected)
 
     def test_status_conditions(self):
@@ -1022,10 +1048,23 @@ class TestGetChassisPowerPowersupplies(unittest.TestCase):
         )
         self.assertEqual(set(out), expected)
 
+    # ---------------------------------------------------------------------------
+    # get_chassis_power_voltages
+    # ---------------------------------------------------------------------------
+    def test_null_output_watts_is_empty(self):
+        # libredfish Supermicro mockup: both output fields are null on two units
+        out = redfish.get_chassis_power_powersupplies(
+            {'LastPowerOutputWatts': None, 'PowerOutputWatts': None}
+        )
+        self.assertEqual(out['LastPowerOutputWatts'], '')
 
-# ---------------------------------------------------------------------------
-# get_chassis_power_voltages
-# ---------------------------------------------------------------------------
+    def test_power_output_watts_fallback(self):
+        out = redfish.get_chassis_power_powersupplies(
+            {'LastPowerOutputWatts': None, 'PowerOutputWatts': 329}
+        )
+        self.assertEqual(out['LastPowerOutputWatts'], 329)
+
+
 class TestGetChassisPowerVoltages(unittest.TestCase):
     def test_full_projection(self):
         body = {
@@ -1178,10 +1217,17 @@ class TestGetChassisThermalFans(unittest.TestCase):
         expected = set(redfish.CHASSIS_FAN_KEYS) | set(redfish.CHASSIS_FAN_NESTED_KEYS)
         self.assertEqual(set(out), expected)
 
+    # ---------------------------------------------------------------------------
+    # get_chassis_thermal_redundancy
+    # ---------------------------------------------------------------------------
+    def test_null_reading_with_rpm_units_is_empty(self):
+        out = redfish.get_chassis_thermal_fans(
+            {'Reading': None, 'ReadingRPM': None, 'ReadingUnits': 'RPM'}
+        )
+        self.assertEqual(out['Reading'], '')
+        self.assertEqual(out['ReadingUnits'], 'RPM')
 
-# ---------------------------------------------------------------------------
-# get_chassis_thermal_redundancy
-# ---------------------------------------------------------------------------
+
 class TestGetChassisThermalRedundancy(unittest.TestCase):
     def test_full_projection(self):
         out = redfish.get_chassis_thermal_redundancy(
@@ -1274,6 +1320,36 @@ class TestGetManagerLogservicesSelEntries(unittest.TestCase):
             msg,
             f'* 2021-08-01: Temp high{CRIT_SUFFIX}\n* 2021-08-03: warn msg{WARN_SUFFIX}\n',
         )
+
+    def test_multi_line_message_is_one_line(self):
+        # HPE iLO 5 2.70 sends a drive failure across two lines
+        body = {
+            'Members': [
+                {
+                    'Created': '2022-06-06T20:48:38Z',
+                    'Message': 'Drive Failure. Replace:\nPort: 1I, bay: 1 (Unknown)\n',
+                    'Severity': 'Warning',
+                }
+            ]
+        }
+        msg, state, _ = redfish.get_manager_logservices_sel_entries(body)
+        self.assertEqual(state, STATE_WARN)
+        self.assertEqual(
+            msg,
+            '* 2022-06-06T20:48:38Z: Drive Failure. Replace: Port: 1I, bay: 1'
+            f' (Unknown){WARN_SUFFIX}\n',
+        )
+
+    def test_multi_line_message_matches_as_one_line(self):
+        body = {
+            'Members': [
+                {'Created': 'x', 'Message': 'Drive\nFailure', 'Severity': 'Warning'}
+            ]
+        }
+        msg, _, _ = redfish.get_manager_logservices_sel_entries(
+            body, ignore=[re.compile('Drive Failure')]
+        )
+        self.assertEqual(msg, '')
 
     def test_ok_entries_are_skipped(self):
         body = {'Members': [{'Created': 'x', 'Message': 'm', 'Severity': 'OK'}]}
@@ -1513,6 +1589,15 @@ class TestGetPerfdata(unittest.TestCase):
             key='ReadingCelsius',
         )
         self.assertEqual(out, "'b_a'=22 ")
+
+    def test_label_without_context_has_no_leading_underscore(self):
+        # HPE iLO 5 2.12: legacy Thermal fans carry no PhysicalContext
+        out = redfish.get_perfdata({'Name': 'Fan 3', 'Reading': 11})
+        self.assertEqual(out, "'Fan_3'=11 ")
+
+    def test_label_without_name_has_no_trailing_underscore(self):
+        out = redfish.get_perfdata({'PhysicalContext': 'CPU', 'Reading': 11})
+        self.assertEqual(out, "'CPU'=11 ")
 
     def test_label_built_from_empty_name_and_context(self):
         out = redfish.get_perfdata({'Reading': 5})
@@ -1837,6 +1922,84 @@ class TestGetSensorState(unittest.TestCase):
         # Only user thresholds treat 0 as unset; a default threshold of 0 is real.
         self.assertEqual(self._state(Reading=1, Thresholds_UpperCaution=0), STATE_WARN)
 
+    def test_upper_threshold_minus_one_is_not_configured(self):
+        # HPE iLO 7 1.14 on the SFP+ cage of a ProLiant DL360 Gen12 reports all upper
+        # thresholds as -1 next to a reading of 0
+        self.assertEqual(
+            self._state(
+                Reading=0,
+                Thresholds_UpperCaution=-1,
+                Thresholds_UpperCritical=-1,
+                Thresholds_UpperFatal=-1,
+            ),
+            STATE_OK,
+        )
+
+    def test_upper_threshold_minus_one_keeps_the_others(self):
+        # an HPE Cray EX254n reports UpperCritical -1 next to UpperCaution 90
+        self.assertEqual(
+            self._state(
+                Reading=39,
+                Thresholds_UpperCaution=90,
+                Thresholds_UpperCritical=-1,
+            ),
+            STATE_OK,
+        )
+        self.assertEqual(
+            self._state(
+                Reading=91,
+                Thresholds_UpperCaution=90,
+                Thresholds_UpperCritical=-1,
+            ),
+            STATE_WARN,
+        )
+
+    def test_upper_user_threshold_minus_one_is_not_configured(self):
+        self.assertEqual(
+            self._state(Reading=5, Thresholds_UpperCriticalUser=-1), STATE_OK
+        )
+
+    def test_lower_threshold_minus_one_still_counts(self):
+        self.assertEqual(
+            self._state(Reading=-5, Thresholds_LowerCaution=-1), STATE_WARN
+        )
+
+    def test_energy_totals_are_not_evaluated(self):
+        # NVIDIA DGX H100 (libredfish nvidia_viking mockup): a GPU energy total
+        # beyond its threshold; HPE Cray XD690: one beyond its range
+        for reading_type in ('EnergyJoules', 'EnergykWh', 'EnergyWh'):
+            self.assertEqual(
+                self._state(
+                    Reading=1928404.186,
+                    ReadingType=reading_type,
+                    Thresholds_UpperCaution=272850,
+                ),
+                STATE_OK,
+            )
+            self.assertEqual(
+                self._state(
+                    Reading=64677216256,
+                    ReadingType=reading_type,
+                    ReadingRangeMin=0,
+                    ReadingRangeMax=4294968,
+                ),
+                STATE_OK,
+            )
+
+    def test_energy_total_health_still_counts(self):
+        self.assertEqual(
+            self._state(
+                Reading=1, ReadingType='EnergyJoules', Status_Health='Critical'
+            ),
+            STATE_CRIT,
+        )
+
+    def test_power_reading_type_is_evaluated(self):
+        self.assertEqual(
+            self._state(Reading=900, ReadingType='Power', Thresholds_UpperCaution=800),
+            STATE_WARN,
+        )
+
     def test_default_upper_caution_breach(self):
         self.assertEqual(
             self._state(Reading=82, Thresholds_UpperCaution=80), STATE_WARN
@@ -2155,7 +2318,113 @@ class TestGetSystems(unittest.TestCase):
         out = redfish.get_systems({})
         expected = set(redfish.SYSTEMS_KEYS) | set(redfish.SYSTEMS_NESTED_KEYS)
         expected.add('Status_Conditions')
+        expected.add('Oem_Hpe_AggregateHealthStatus')
         self.assertEqual(set(out), expected)
+
+    def test_hpe_aggregate_health(self):
+        # shape of an HPE iLO 5 2.12 ComputerSystem, labels of the iLO web interface
+        body = {
+            'Oem': {
+                'Hpe': {
+                    'AggregateHealthStatus': {
+                        'AgentlessManagementService': 'Ready',
+                        'BiosOrHardwareHealth': {'Status': {'Health': 'Warning'}},
+                        'FanRedundancy': 'Redundant',
+                        'Fans': {'Status': {'Health': 'OK'}},
+                        'Network': {'Status': {'Health': 'Warning'}},
+                        'PowerSupplies': {
+                            'PowerSuppliesMismatch': False,
+                            'Status': {'Health': 'OK'},
+                        },
+                        'PowerSupplyRedundancy': 'FailedRedundant',
+                        'SmartStorageBattery': {'Status': {'Health': 'OK'}},
+                    }
+                }
+            }
+        }
+        out = redfish.get_systems(body)['Oem_Hpe_AggregateHealthStatus']
+        self.assertEqual(
+            out,
+            [
+                {'Name': 'BIOS/Hardware Health', 'Health': 'Warning'},
+                {'Name': 'Fan Redundancy', 'Health': 'OK'},
+                {'Name': 'Fans', 'Health': 'OK'},
+                {'Name': 'Network', 'Health': 'Warning'},
+                {'Name': 'Power Supplies', 'Health': 'OK'},
+                {'Name': 'Power Supply Redundancy', 'Health': 'Warning'},
+                {'Name': 'Smart Storage Energy Pack', 'Health': 'OK'},
+            ],
+        )
+
+    def test_hpe_aggregate_health_skips_summary_and_agent(self):
+        body = {
+            'Oem': {
+                'Hpe': {
+                    'AggregateHealthStatus': {
+                        'AgentlessManagementService': 'Unavailable',
+                        'AggregateServerHealth': 'Critical',
+                    }
+                }
+            }
+        }
+        self.assertEqual(redfish.get_systems(body)['Oem_Hpe_AggregateHealthStatus'], [])
+
+    def test_hpe_aggregate_health_redundancy_values(self):
+        for value, health in (
+            ('Redundant', 'OK'),
+            ('NonRedundant', 'OK'),
+            ('Unknown', 'OK'),
+            ('FailedRedundant', 'Warning'),
+        ):
+            body = {'Oem': {'Hpe': {'AggregateHealthStatus': {'FanRedundancy': value}}}}
+            self.assertEqual(
+                redfish.get_systems(body)['Oem_Hpe_AggregateHealthStatus'],
+                [{'Name': 'Fan Redundancy', 'Health': health}],
+            )
+
+    def test_hpe_aggregate_health_unknown_member_and_null(self):
+        body = {
+            'Oem': {
+                'Hpe': {
+                    'AggregateHealthStatus': {
+                        'GraphicsProcessors': {'Status': {'Health': 'Critical'}},
+                        'Memory': {'Status': {'Health': None}},
+                        'Storage': {'Status': None},
+                        'Temperatures': 'OK',
+                    }
+                }
+            }
+        }
+        self.assertEqual(
+            redfish.get_systems(body)['Oem_Hpe_AggregateHealthStatus'],
+            [{'Name': 'Graphics Processors', 'Health': 'Critical'}],
+        )
+
+    def test_hpe_aggregate_health_absent_or_malformed(self):
+        for body in (
+            {},
+            {'Oem': None},
+            {'Oem': {'Dell': {}}},
+            {'Oem': {'Hpe': {'AggregateHealthStatus': None}}},
+            {'Oem': {'Hpe': {'AggregateHealthStatus': ['x']}}},
+        ):
+            self.assertEqual(
+                redfish.get_systems(body)['Oem_Hpe_AggregateHealthStatus'], []
+            )
+
+    def test_padded_and_null_strings(self):
+        # HPE iLO 5 pads the processor model, null fields read as empty
+        body = {
+            'SerialNumber': None,
+            'Model': ' DL385 ',
+            'ProcessorSummary': {'Model': 'AMD EPYC 7763 64-Core Processor    '},
+        }
+        out = redfish.get_systems(body)
+        self.assertEqual(out['SerialNumber'], '')
+        self.assertEqual(out['Model'], 'DL385')
+        self.assertEqual(
+            out['ProcessorSummary_Model'], 'AMD EPYC 7763 64-Core Processor'
+        )
 
     def test_status_conditions(self):
         out = redfish.get_systems(
@@ -2239,6 +2508,26 @@ class TestGetSystemsMemory(unittest.TestCase):
     def test_hpe_dimmstatus_absent(self):
         out = redfish.get_systems_memory({'Oem': {'Hpe': {'DIMMStatus': 'NotPresent'}}})
         self.assertEqual(out['Status_State'], 'Absent')
+
+    def test_slot_falls_back_to_device_locator(self):
+        # HPE iLO 5 2.12 (Memory.v1_7_1) sends no Location, only DeviceLocator
+        out = redfish.get_systems_memory({'DeviceLocator': 'PROC 1 DIMM 3'})
+        self.assertEqual(out['Location_ServiceLabel'], 'PROC 1 DIMM 3')
+
+    def test_slot_prefers_location(self):
+        out = redfish.get_systems_memory(
+            {
+                'DeviceLocator': 'PROC 1 DIMM 3',
+                'Location': {'PartLocation': {'ServiceLabel': 'DIMM A3'}},
+            }
+        )
+        self.assertEqual(out['Location_ServiceLabel'], 'DIMM A3')
+
+    def test_slot_without_both_is_empty(self):
+        for body in ({}, {'DeviceLocator': None}, {'DeviceLocator': {'x': 1}}):
+            self.assertEqual(
+                redfish.get_systems_memory(body)['Location_ServiceLabel'], ''
+            )
 
     def test_fujitsu_signal_legacy_status_ok(self):
         # vendor quirk: Fujitsu uses SignalStatus (state) + LegacyStatus (health)
@@ -3115,7 +3404,8 @@ class TestGetSystemsEthernetInterfaces(unittest.TestCase):
         body = dict(self.BODY, LinkStatus='LinkDown', SpeedMbps=None)
         out = redfish.get_systems_ethernetinterfaces(body)
         self.assertEqual(out['LinkStatus'], 'LinkDown')
-        self.assertIsNone(out['SpeedMbps'])
+        # a null reads as empty, like a missing field, so a table never shows "None"
+        self.assertEqual(out['SpeedMbps'], '')
 
 
 class TestGetSystemsProcessors(unittest.TestCase):

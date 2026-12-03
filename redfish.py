@@ -11,7 +11,7 @@
 """This library parses data returned from the Redfish API."""
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026120101'
+__version__ = '2026120301'
 
 import atexit
 import base64
@@ -171,6 +171,7 @@ CHASSIS_SENSOR_KEYS = (
     'Reading',
     'ReadingRangeMax',
     'ReadingRangeMin',
+    'ReadingType',
     'ReadingUnits',
 )
 
@@ -265,6 +266,41 @@ FIRMWARE_NESTED_KEYS = {
     'Status_Health': ('Status', 'Health'),
     'Status_HealthRollup': ('Status', 'HealthRollup'),
 }
+
+# HPE iLO sums up the health of a system per subsystem in
+# `Oem.Hpe.AggregateHealthStatus` of the ComputerSystem, the list the iLO web interface
+# shows under "Subsystems and Devices". The standard `Status.Health` of the system and
+# its chassis only says that one of them is not OK. Of the 15 members HPE documents for
+# iLO 5, 13 are evaluated here, under the label the web interface uses:
+# `BiosOrHardwareHealth`, `Fans`, `LiquidCooling`, `Memory`, `Network`, `PowerSupplies`,
+# `Processors`, `SmartStorageBattery`, `Storage` and `Temperatures` carry a standard
+# `Status.Health`; `FanRedundancy`, `LiquidCoolingRedundancy` and
+# `PowerSupplyRedundancy` carry `Redundant`, `NonRedundant`, `FailedRedundant` or
+# `Unknown`, of which only `FailedRedundant` is a fault (a server with a single power
+# supply is `NonRedundant` by design). Left out are `AgentlessManagementService`
+# (`Ready` or `Unavailable`, whether the host agent runs, no health) and
+# `AggregateServerHealth`, the summary of all others. A member HPE adds later and that
+# carries a `Status.Health` is evaluated under its own name. Verified against the iLO 5
+# 3.09 resource definitions (HPEDevCom/redfishdocs,
+# ilo5_computersystem_resourcedefns309) and against responses of iLO 5 2.12, 2.46, 2.55,
+# 2.70, 2.72, 3.11 and 3.14, iLO 6 1.54 and 1.66 and iLO 7 1.13, 1.14 and 1.17, of which
+# iLO 5 2.12 to 2.55 do not send `AggregateServerHealth` yet.
+HPE_AGGREGATE_HEALTH_LABELS = {
+    'BiosOrHardwareHealth': 'BIOS/Hardware Health',
+    'FanRedundancy': 'Fan Redundancy',
+    'Fans': 'Fans',
+    'LiquidCooling': 'Liquid Cooling',
+    'LiquidCoolingRedundancy': 'Liquid Cooling Redundancy',
+    'Memory': 'Memory',
+    'Network': 'Network',
+    'PowerSupplies': 'Power Supplies',
+    'PowerSupplyRedundancy': 'Power Supply Redundancy',
+    'Processors': 'Processors',
+    'SmartStorageBattery': 'Smart Storage Energy Pack',
+    'Storage': 'Storage',
+    'Temperatures': 'Temperatures',
+}
+HPE_AGGREGATE_HEALTH_SKIPPED = ('AgentlessManagementService', 'AggregateServerHealth')
 
 MANAGER_KEYS = (
     'FirmwareVersion',
@@ -1791,7 +1827,49 @@ def _nested(redfish, path):
         if not isinstance(ref, dict):
             return ''
         ref = ref.get(step)
-    return ref if isinstance(ref, (str, int, float)) else ''
+    if isinstance(ref, str):
+        return ref.strip()
+    return ref if isinstance(ref, (int, float)) else ''
+
+
+def _flat(redfish, keys):
+    """
+    Project the top-level `keys` of a Redfish resource onto a flat dict.
+
+    A missing key and a `null` both read as `''`, so a table never shows "None".
+    Strings lose leading and trailing whitespace: firmware pads fixed-width fields,
+    HPE iLO 5 for example a processor model ("AMD EPYC 7702 64-Core Processor" plus 16
+    spaces) and serial numbers. Every other value is passed through unchanged.
+
+    Parameters
+    ----------
+    redfish : dict
+        The Redfish resource.
+    keys : tuple of str
+        The keys to project.
+
+    Returns
+    -------
+    dict
+        One entry per key.
+
+    Examples
+    --------
+    >>> _flat(
+    ...     {'Model': 'EPYC  ', 'SerialNumber': None, 'Count': 2},
+    ...     ('Count', 'Model', 'SerialNumber'),
+    ... )
+    {'Count': 2, 'Model': 'EPYC', 'SerialNumber': ''}
+    """
+    data = {}
+    for key in keys:
+        value = redfish.get(key)
+        if value is None:
+            value = ''
+        elif isinstance(value, str):
+            value = value.strip()
+        data[key] = value
+    return data
 
 
 def _status_conditions(redfish):
@@ -1851,6 +1929,68 @@ def _status_conditions(redfish):
     return result
 
 
+def _hpe_aggregate_health(redfish):
+    """
+    Return the per-subsystem health HPE iLO reports for a system.
+
+    See `HPE_AGGREGATE_HEALTH_LABELS` for the members, their labels and how a redundancy
+    value maps onto a health. A member whose health is missing or `null` (HPE: "value
+    temporarily unavailable") is left out.
+
+    Parameters
+    ----------
+    redfish : dict
+        The ComputerSystem resource.
+
+    Returns
+    -------
+    list of dict
+        One dict per subsystem, sorted by label, with `Name` (the label of the iLO web
+        interface, e.g. "BIOS/Hardware Health") and `Health` ("OK", "Warning" or
+        "Critical", as sent). Empty if the system is not an HPE one.
+
+    Examples
+    --------
+    >>> _hpe_aggregate_health(
+    ...     {
+    ...         'Oem': {
+    ...             'Hpe': {
+    ...                 'AggregateHealthStatus': {
+    ...                     'Network': {'Status': {'Health': 'Warning'}},
+    ...                     'PowerSupplyRedundancy': 'FailedRedundant',
+    ...                 }
+    ...             }
+    ...         }
+    ...     }
+    ... )
+    [{'Name': 'Network', 'Health': 'Warning'},
+     {'Name': 'Power Supply Redundancy', 'Health': 'Warning'}]
+    """
+    aggregate = redfish.get('Oem') if isinstance(redfish, dict) else None
+    for step in ('Hpe', 'AggregateHealthStatus'):
+        aggregate = aggregate.get(step) if isinstance(aggregate, dict) else None
+    if not isinstance(aggregate, dict):
+        return []
+    result = []
+    for key, value in aggregate.items():
+        if key in HPE_AGGREGATE_HEALTH_SKIPPED:
+            continue
+        if isinstance(value, dict):
+            health = _nested(value, ('Status', 'Health'))
+        elif key.endswith('Redundancy') and isinstance(value, str):
+            health = 'Warning' if value.strip() == 'FailedRedundant' else 'OK'
+        else:
+            continue
+        if not isinstance(health, str) or not health:
+            continue
+        label = HPE_AGGREGATE_HEALTH_LABELS.get(key)
+        if label is None:
+            # a member HPE adds later: "LiquidCooling" -> "Liquid Cooling"
+            label = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', str(key))
+        result.append({'Name': label, 'Health': health})
+    return sorted(result, key=lambda item: item['Name'])
+
+
 def get_chassis(redfish):
     """
     Extract chassis information from a Redfish API response.
@@ -1886,6 +2026,8 @@ def get_chassis(redfish):
         - **Status_Conditions** (`list`): Why the health is not OK, as far as the chassis
           says so: one dict with `Message` and `Severity` per condition, see
           `_status_conditions()`. Empty if the chassis reports none.
+        - **Links_ComputerSystems** (`list`): The `@odata.id` of every computer system
+          the chassis contains, from `Links.ComputerSystems`. Empty if it names none.
         - **Thermal_@odata.id** (`str`): The OData ID of the legacy Thermal resource.
 
         A link is an empty string when the chassis does not advertise it. Some
@@ -1903,10 +2045,17 @@ def get_chassis(redfish):
     >>> get_chassis(redfish_data)
     {'AssetTag': '12345', 'ChassisType': 'Rackmount', 'Id': '1', 'PowerState': 'On', ...}
     """
-    data = {key: redfish.get(key, '') for key in CHASSIS_KEYS}
+    data = _flat(redfish, CHASSIS_KEYS)
     for out_key, path in CHASSIS_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
     data['Status_Conditions'] = _status_conditions(redfish)
+    links = redfish.get('Links')
+    systems = links.get('ComputerSystems') if isinstance(links, dict) else None
+    data['Links_ComputerSystems'] = [
+        member['@odata.id']
+        for member in (systems if isinstance(systems, list) else [])
+        if isinstance(member, dict) and isinstance(member.get('@odata.id'), str)
+    ]
     return data
 
 
@@ -1945,7 +2094,7 @@ def get_chassis_power_powercontrol(redfish):
     >>> get_chassis_power_powercontrol(redfish_data)
     {'Name': 'System Power Control', 'PowerConsumedWatts': 344, ..., 'Status_State': 'Enabled', ...}
     """
-    data = {key: redfish.get(key, '') for key in CHASSIS_POWER_CONTROL_KEYS}
+    data = _flat(redfish, CHASSIS_POWER_CONTROL_KEYS)
 
     for out_key, path in CHASSIS_POWER_CONTROL_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
@@ -1994,9 +2143,11 @@ def get_chassis_power_powersupplies(redfish):
     >>> get_chassis_power_powersupplies(redfish_data)
     {'FirmwareVersion': '1.0', 'LastPowerOutputWatts': 200, 'PowerCapacityWatts': 500, ...}
     """
-    data = {key: redfish.get(key, '') for key in CHASSIS_POWER_KEYS}
+    data = _flat(redfish, CHASSIS_POWER_KEYS)
     if data['LastPowerOutputWatts'] in ('', None):
-        data['LastPowerOutputWatts'] = redfish.get('PowerOutputWatts', '')
+        data['LastPowerOutputWatts'] = _flat(redfish, ('PowerOutputWatts',))[
+            'PowerOutputWatts'
+        ]
 
     for out_key, path in CHASSIS_POWER_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
@@ -2043,7 +2194,7 @@ def get_chassis_power_voltages(redfish):
     >>> get_chassis_power_voltages(redfish_data)
     {'LowerThresholdCritical': 10, 'ReadingVolts': 12, 'UpperThresholdCritical': 15, ...}
     """
-    data = {key: redfish.get(key, '') for key in CHASSIS_VOLTAGE_KEYS}
+    data = _flat(redfish, CHASSIS_VOLTAGE_KEYS)
 
     for out_key, path in CHASSIS_VOLTAGE_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
@@ -2074,6 +2225,8 @@ def get_chassis_sensors(redfish):
         - **Reading** (`str`): The current reading of the sensor.
         - **ReadingRangeMax** (`str`): The maximum reading range of the sensor.
         - **ReadingRangeMin** (`str`): The minimum reading range of the sensor.
+        - **ReadingType** (`str`): The type of the reading, e.g. "Temperature" or
+          "EnergyJoules".
         - **ReadingUnits** (`str`): The units of the sensor reading.
         - **Thresholds_LowerCaution** (`str`): The lower caution threshold for the sensor.
         - **Thresholds_LowerCautionUser** (`str`): User-defined lower caution threshold.
@@ -2101,7 +2254,7 @@ def get_chassis_sensors(redfish):
     >>> sensor['Reading'], sensor['Thresholds_LowerCaution'], sensor['Status_Health']
     (75, 30, '')
     """
-    data = {key: redfish.get(key, '') for key in CHASSIS_SENSOR_KEYS}
+    data = _flat(redfish, CHASSIS_SENSOR_KEYS)
 
     for out_key, path in CHASSIS_SENSOR_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
@@ -2150,7 +2303,7 @@ def get_chassis_thermal_fans(redfish):
     >>> get_chassis_thermal_fans(redfish_data)
     {'FanName': 'Fan1', 'Reading': 80, 'UpperThresholdCritical': 100, ...}
     """
-    data = {key: redfish.get(key, '') for key in CHASSIS_FAN_KEYS}
+    data = _flat(redfish, CHASSIS_FAN_KEYS)
 
     for out_key, path in CHASSIS_FAN_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
@@ -2160,7 +2313,7 @@ def get_chassis_thermal_fans(redfish):
     # Reading / ReadingUnits so get_perfdata() and the table see one shape.
     if redfish.get('ReadingRPM') is not None or redfish.get('ReadingUnits') == 'RPM':
         reading = redfish.get('ReadingRPM')
-        data['Reading'] = redfish.get('Reading', '') if reading is None else reading
+        data['Reading'] = data['Reading'] if reading is None else reading
         data['ReadingUnits'] = 'RPM'
     elif redfish.get('ReadingUnits') == 'Percent':
         data['ReadingUnits'] = '%'
@@ -2200,7 +2353,7 @@ def get_chassis_thermal_redundancy(redfish):
     >>> get_chassis_thermal_redundancy(redfish_data)
     {'Mode': 'Active', 'Name': 'Thermal Redundancy', 'Status_State': 'Enabled', 'Status_Health': 'OK'}
     """
-    data = {key: redfish.get(key, '') for key in CHASSIS_THERMAL_REDUNDANCY_KEYS}
+    data = _flat(redfish, CHASSIS_THERMAL_REDUNDANCY_KEYS)
 
     for out_key, path in CHASSIS_THERMAL_REDUNDANCY_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
@@ -2250,7 +2403,7 @@ def get_chassis_thermal_temperatures(redfish):
     >>> get_chassis_thermal_temperatures(redfish_data)
     {'LowerThresholdCritical': '10', 'LowerThresholdFatal': '5', 'LowerThresholdNonCritical': '15', 'Name': 'Thermal Sensor', 'ReadingCelsius': '22', 'Status_State': 'Enabled', 'Status_Health': 'OK'}
     """
-    data = {key: redfish.get(key, '') for key in CHASSIS_THERMAL_TEMP_KEYS}
+    data = _flat(redfish, CHASSIS_THERMAL_TEMP_KEYS)
 
     for out_key, path in CHASSIS_THERMAL_TEMP_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
@@ -2394,7 +2547,7 @@ def get_manager(redfish):
     >>> get_manager(redfish_data)
     {'FirmwareVersion': '1.45', 'ManagerType': 'BMC', ..., 'Status_State': 'Enabled', ...}
     """
-    data = {key: redfish.get(key, '') for key in MANAGER_KEYS}
+    data = _flat(redfish, MANAGER_KEYS)
 
     for out_key, path in MANAGER_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
@@ -2491,7 +2644,10 @@ def get_manager_logservices_sel_entries(
         severity = f'{entry.get("Severity") or ""}'.lower()
         if severity == 'ok':
             continue
-        message = f'{entry.get("Message") or ""}'
+        # the message comes from the remote system and may span lines (HPE iLO 5 2.70:
+        # "...should be replaced:\nPort: 1I, box:3, bay: 1"). Reduced to one line, it
+        # cannot pass for further lines of the output, and the state stays at its end.
+        message = ' '.join(f'{entry.get("Message") or ""}'.split())
         # --ignore: drop entries whose message matches any ignore pattern
         if ignore and any(p.search(message) for p in ignore):
             continue
@@ -2512,7 +2668,9 @@ def get_manager_logservices_sel_entries(
                 continue
         msg_state = SEVERITY_TO_STATE.get(severity, STATE_OK)
         # an entry without a message is still named, instead of an empty line
-        shown = message or entry.get('Name') or entry.get('@odata.id') or ''
+        shown = message or ' '.join(
+            f'{entry.get("Name") or entry.get("@odata.id") or ""}'.split()
+        )
         lines.append(
             '* {}: {}{}'.format(created, shown, base.state2str(msg_state, prefix=' '))
         )
@@ -2578,7 +2736,10 @@ def get_perfdata(data, key='Reading'):
     _min = data.get('ReadingRangeMin') or None
     _max = data.get('ReadingRangeMax') or None
 
-    label = f'{physical_context}_{name}'.replace(' ', '_')
+    # a part that is missing leaves no stray underscore: HPE iLO 5 sets no
+    # `PhysicalContext` on the fans of the legacy Thermal resource ("_Fan_3")
+    label = '_'.join(str(part) for part in (physical_context, name) if part) or '_'
+    label = label.replace(' ', '_')
     return base.get_perfdata(label, value, uom, warn, crit, _min, _max)
 
 
@@ -2592,6 +2753,16 @@ def get_perfdata(data, key='Reading'):
 # this far, see `UNMONITORED_STATES`. The descriptions are those of `Resource.json` in
 # DMTF Redfish-Publications 2026.2 (Resource.v1_25_0).
 _READING_STATES = ('', None, 'Degraded', 'Enabled', 'Qualified', 'Quiesced')
+
+# The `ReadingType` values of a sensor that accumulates: the energy consumed since some
+# start, which only ever grows (and wraps). A threshold or a reading range says nothing
+# about such a value, so it is not evaluated. Of the 34 `ReadingType` values of
+# Sensor.v1_14_0 (DMTF Redfish-Publications 2026.2), these three are energy totals;
+# `ChargeAh` is the charge a battery holds, no total. NVIDIA DGX H100 and HPE Cray XD690
+# report their GPU energy as `EnergyJoules` with a `ReadingRangeMax` of 4294968, which
+# the running total passes (XD690: 64677216256), the DGX H100 also with an
+# `UpperCaution` of 272850 (reading: 1928404).
+_ACCUMULATING_READING_TYPES = ('EnergyJoules', 'EnergykWh', 'EnergyWh')
 
 
 def get_sensor_state(data, key='Reading'):
@@ -2622,8 +2793,10 @@ def get_sensor_state(data, key='Reading'):
        Redfish defines a critical reading as "above normal range but not yet fatal", and
        vendors act on it accordingly: HPE iLO labels `UpperCritical` "Caution" and
        `UpperFatal` "Critical". Only a fatal reading therefore returns STATE_CRIT.
-       A user-defined threshold of `0` counts as not configured, since implementations
-       report `0` for a user threshold nobody has set.
+       A user-defined threshold of `0` and an upper threshold of `-1` count as not
+       configured, since implementations report them for a threshold nobody has set.
+       A sensor whose `ReadingType` is an energy total (`EnergyJoules`, `EnergykWh`,
+       `EnergyWh`) only ever grows, so neither thresholds nor range apply to it.
        Otherwise, if any thresholds were present but none breached, returns STATE_OK.
     4. **ReadingRange** (last-resort sanity check)
        If both `ReadingRangeMin` and `ReadingRangeMax` are defined and differ, returns STATE_WARN
@@ -2697,6 +2870,8 @@ def get_sensor_state(data, key='Reading'):
         return health_state
     if data.get('Status_State') not in _READING_STATES:
         return STATE_OK
+    if data.get('ReadingType') in _ACCUMULATING_READING_TYPES:
+        return STATE_OK
 
     # read the actual sensor reading
     raw = data.get(key)
@@ -2714,17 +2889,31 @@ def get_sensor_state(data, key='Reading'):
         parsed = _parse(val)
         return None if parsed == 0 else parsed
 
+    # an upper threshold of -1 means "not set" as well: HPE iLO 7 reports
+    # `UpperCaution`, `UpperCritical` and `UpperFatal` of -1 on the SFP+ cage sensors of
+    # a ProLiant DL360 Gen12, the controller of an HPE Cray EX254n `UpperCritical` of -1
+    # next to an `UpperCaution` of 90 on a CPU temperature. Taken at its word, every
+    # reading of 0 or more would breach it. A lower threshold of -1 can be meant (a
+    # temperature, a negative rail), so it counts.
+    def _parse_upper(val):
+        parsed = _parse(val)
+        return None if parsed == -1 else parsed
+
+    def _parse_upper_user(val):
+        parsed = _parse_user(val)
+        return None if parsed == -1 else parsed
+
     # parse thresholds
     low_caut = _parse(data.get('Thresholds_LowerCaution'))
     low_caut_usr = _parse_user(data.get('Thresholds_LowerCautionUser'))
     low_crit = _parse(data.get('Thresholds_LowerCritical'))
     low_crit_usr = _parse_user(data.get('Thresholds_LowerCriticalUser'))
     low_fatal = _parse(data.get('Thresholds_LowerFatal'))
-    up_caut = _parse(data.get('Thresholds_UpperCaution'))
-    up_caut_usr = _parse_user(data.get('Thresholds_UpperCautionUser'))
-    up_crit = _parse(data.get('Thresholds_UpperCritical'))
-    up_crit_usr = _parse_user(data.get('Thresholds_UpperCriticalUser'))
-    up_fatal = _parse(data.get('Thresholds_UpperFatal'))
+    up_caut = _parse_upper(data.get('Thresholds_UpperCaution'))
+    up_caut_usr = _parse_upper_user(data.get('Thresholds_UpperCautionUser'))
+    up_crit = _parse_upper(data.get('Thresholds_UpperCritical'))
+    up_crit_usr = _parse_upper_user(data.get('Thresholds_UpperCriticalUser'))
+    up_fatal = _parse_upper(data.get('Thresholds_UpperFatal'))
 
     # if *any* thresholds are defined, use threshold logic
     if any(
@@ -2870,6 +3059,9 @@ def get_systems(redfish):
         - `Status_Conditions`: Why the health is not OK, as far as the system says so:
           one dict with `Message` and `Severity` per condition, see
           `_status_conditions()`. Empty if the system reports none.
+        - `Oem_Hpe_AggregateHealthStatus`: The health HPE iLO reports per subsystem
+          ("BIOS/Hardware Health", "Network", ...): one dict with `Name` and `Health`
+          per subsystem, see `_hpe_aggregate_health()`. Empty on other vendors.
 
     Examples
     --------
@@ -2889,11 +3081,12 @@ def get_systems(redfish):
     >>> system['BiosVersion'], system['ProcessorSummary_Count'], system['Manufacturer']
     ('1.0.0', 2, '')
     """
-    data = {key: redfish.get(key, '') for key in SYSTEMS_KEYS}
+    data = _flat(redfish, SYSTEMS_KEYS)
 
     for out_key, path in SYSTEMS_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
     data['Status_Conditions'] = _status_conditions(redfish)
+    data['Oem_Hpe_AggregateHealthStatus'] = _hpe_aggregate_health(redfish)
 
     return data
 
@@ -2941,7 +3134,7 @@ def get_systems_ethernetinterfaces(redfish):
     >>> get_systems_ethernetinterfaces(redfish_data)
     {'MACAddress': '12:44:6A:3B:04:11', 'LinkStatus': 'LinkUp', 'SpeedMbps': 1000, ...}
     """
-    data = {key: redfish.get(key, '') for key in ETHERNET_KEYS}
+    data = _flat(redfish, ETHERNET_KEYS)
 
     for out_key, path in ETHERNET_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
@@ -2990,7 +3183,9 @@ def get_systems_memory(redfish):
         - `CapacityMiB`: The capacity in human-readable format (converted from mebibytes).
         - `ErrorCorrection`: The error correction scheme (e.g., "MultiBitECC").
         - `Id`: The unique identifier of the memory module.
-        - `Location_ServiceLabel`: The service label of the slot (e.g., "DIMM 1").
+        - `Location_ServiceLabel`: The service label of the slot (e.g., "DIMM 1"),
+          or the deprecated `DeviceLocator` (e.g., "PROC 1 DIMM 3") where the module has
+          no `Location`, as on HPE iLO 5 to 7.
         - `Manufacturer`: The manufacturer of the module.
         - `MemoryDeviceType`: The device type (e.g., "DDR4").
         - `MemoryType`: The memory media type (e.g., "DRAM").
@@ -3014,10 +3209,16 @@ def get_systems_memory(redfish):
     >>> get_systems_memory(redfish_data)
     {'CapacityMiB': '32.0GiB', 'MemoryDeviceType': 'DDR4', 'Name': 'DIMM Slot 1', ...}
     """
-    data = {key: redfish.get(key, '') for key in MEMORY_KEYS}
+    data = _flat(redfish, MEMORY_KEYS)
 
     for out_key, path in MEMORY_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
+    if not data['Location_ServiceLabel']:
+        # Memory v1.9.0 deprecates `DeviceLocator` in favour of
+        # `Location.PartLocation.ServiceLabel`, but HPE iLO 5 2.12 to 3.14 (Memory
+        # v1.7.1), iLO 6 1.54 and 1.66 and iLO 7 1.13 to 1.17 (Memory v1.14.0) send
+        # only `DeviceLocator`
+        data['Location_ServiceLabel'] = _nested(redfish, ('DeviceLocator',))
 
     # the vendor is detected from the member's own Oem block, so the projection
     # stays self-contained (dict in, dict out)
@@ -3125,7 +3326,7 @@ def get_systems_processors(redfish):
     >>> get_systems_processors(redfish_data)
     {'Model': 'Multi-Core Intel(R) Xeon(R) processor 7xxx Series', 'Socket': 'CPU 1', ...}
     """
-    data = {key: redfish.get(key, '') for key in PROCESSOR_KEYS}
+    data = _flat(redfish, PROCESSOR_KEYS)
 
     for out_key, path in PROCESSOR_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
@@ -3173,7 +3374,7 @@ def get_systems_storage(redfish):
     >>> storage['Drives@odata.count'], storage['Volumes_@odata.id']
     (5, '')
     """
-    data = {key: redfish.get(key, '') for key in SYSTEMS_STORAGE_KEYS}
+    data = _flat(redfish, SYSTEMS_STORAGE_KEYS)
 
     for out_key, path in SYSTEMS_STORAGE_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
@@ -3242,7 +3443,7 @@ def get_systems_storage_drives(redfish):
     >>> drive['CapacityBytes'], drive['Model'], drive['Temperature']
     ('465.7GiB', '970 EVO', '')
     """
-    data = {key: redfish.get(key, '') for key in SYSTEMS_STORAGE_DRIVES_KEYS}
+    data = _flat(redfish, SYSTEMS_STORAGE_DRIVES_KEYS)
 
     for out_key, path in SYSTEMS_STORAGE_DRIVES_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
@@ -3307,7 +3508,7 @@ def get_systems_storage_volumes(redfish):
     >>> get_systems_storage_volumes(redfish_data)
     {'CapacityBytes': '931.3GiB', 'Name': 'Virtual Disk 0', 'RAIDType': 'RAID1', ...}
     """
-    data = {key: redfish.get(key, '') for key in VOLUME_KEYS}
+    data = _flat(redfish, VOLUME_KEYS)
 
     for out_key, path in VOLUME_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)
@@ -3357,7 +3558,7 @@ def get_updateservice_firmwareinventory(redfish):
     >>> get_updateservice_firmwareinventory(redfish_data)
     {'Name': 'Contoso BIOS Firmware', 'Version': 'P79 v1.45', ..., 'Status_State': 'Enabled', ...}
     """
-    data = {key: redfish.get(key, '') for key in FIRMWARE_KEYS}
+    data = _flat(redfish, FIRMWARE_KEYS)
 
     for out_key, path in FIRMWARE_NESTED_KEYS.items():
         data[out_key] = _nested(redfish, path)

@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 * logsource.py: `find_units()` finds the systemd units of a service by their unit files, `group_lines()` groups log lines by what they say or by who caused them, `describe_groups()` renders the groups for a listing, `describe_sources()` sums up a directory with many log files in one line, `since_last()` keeps only the lines written since the last of a set of markers, `covered_since()` tells when a capped read starts too late
 * lvm.py: `get_logical_volumes()` returns `raid_sync_action` and `sync_percent`
 * openmetrics.py: `fetch()` reads a `/metrics` endpoint in the format it answers with, `get_sum()` adds up a metric across its labels
-* redfish.py: `get_chassis()` and `get_systems()` return `Status_Conditions`, the reasons a resource gives for its health
+* redfish.py: `get_chassis()` and `get_systems()` return `Status_Conditions`, the reasons a resource gives for its health; `get_chassis()` also `Links_ComputerSystems`, `get_systems()` also the HPE iLO subsystem health
 * systemd.py: why a unit failed (`failure_reason()`, `get_failure_reasons()`), the last lines it wrote to the journal (`get_log_lines()`) and the command that shows the rest (`journalctl_command()`)
 * url.py: `split_basic_auth()` takes `password`, for a URL that names only the user
 
@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 * base.py: `oao()` and `cu()` collapse two or more blank lines in a row into one
+* redfish.py: `get_sensor_state()` ignores `-1` upper thresholds and energy totals; `get_*()` strip strings and map `null` to `''`; memory slot falls back to `DeviceLocator`; SEL entries and perfdata labels are cleaned up
 * shell.py: `shell_exec()` asks a command that runs into its timeout to end (SIGTERM) and kills it only if it is still running 2 seconds later
 
 
