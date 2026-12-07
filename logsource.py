@@ -548,9 +548,11 @@ def find_units(candidates, root=''):
 
     A consumer that reads the journal of a service has to know which name the service
     runs under, and the distributions differ (`httpd.service` and `apache2.service`,
-    `sshd.service` and `ssh.service`). Only the fixed directories systemd reads unit
-    files from are looked at, and only for names the caller fixed, so nothing a log or a
-    configuration file holds can point a privileged consumer at another unit.
+    `sshd.service` and `ssh.service`). An alias is returned by the name of the unit it
+    points at, which is the name the journal files its entries under. Only the fixed
+    directories systemd reads unit files from are looked at, and only for names the
+    caller fixed, so nothing a log or a configuration file holds can point a privileged
+    consumer at another unit.
 
     A unit is returned once, also where the administrator overrides its file in
     `/etc/systemd/system`, and a unit file two names point at is one unit: the MariaDB
@@ -611,7 +613,14 @@ def find_units(candidates, root=''):
                 if not disk.file_exists(filename, allow_empty=True):
                     continue
                 identity = os.path.realpath(filename)
-                unit = candidate if instance else os.path.basename(filename)
+                # An alias is a symlink to the unit file, and the journal files every
+                # entry under the name of the unit it points at: on Debian and Ubuntu,
+                # `sshd.service` links to `ssh.service`, and `journalctl
+                # --unit=sshd.service` finds nothing. Verified against systemd 249 on
+                # Ubuntu 22.04; in the systemd 263 source,
+                # src/journal/journalctl-filter.c still matches the name as given,
+                # without resolving it.
+                unit = candidate if instance else os.path.basename(identity)
                 # an alias, or an override in /etc of a unit file a package ships
                 if identity in seen or unit in found:
                     continue

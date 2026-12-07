@@ -590,6 +590,21 @@ class TestFindUnits(unittest.TestCase):
             ['mariadb.service'],
         )
 
+    @unittest.skipIf(os.name == 'nt', 'symlinks need privileges on Windows')
+    def test_an_alias_is_found_by_the_unit_it_points_at(self):
+        # Debian and Ubuntu: `systemctl enable ssh` links the alias into /etc, and
+        # the journal files every entry under `ssh.service`, never under the alias
+        self.unit_file('/lib/systemd/system', 'ssh.service')
+        self.unit_file(
+            '/etc/systemd/system',
+            'sshd.service',
+            os.path.join(self.root, 'lib', 'systemd', 'system', 'ssh.service'),
+        )
+        self.assertEqual(
+            lib.logsource.find_units(('sshd.service', 'ssh.service'), self.root),
+            ['ssh.service'],
+        )
+
     def test_an_override_in_etc_is_the_same_unit(self):
         # a full copy in /etc beside the packaged file: two files, one unit
         self.unit_file('/usr/lib/systemd/system', 'sshd.service')
