@@ -30,7 +30,7 @@ Typical use case:
 """
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026101201'
+__version__ = '2026120701'
 
 import re
 from urllib.parse import unquote
@@ -700,9 +700,9 @@ def _explain_virsh_error(stderr, uri):
     advice = ''
     if 'failed to connect to the hypervisor' in stderr:
         advice = (
-            f'Cannot reach the libvirt daemon at "{uri}". Check that the daemon is '
-            f'running ("systemctl status virtqemud.socket", or "libvirtd" on hosts '
-            f'that still run the monolithic daemon) and that the URI names the '
+            f'Cannot reach the libvirt daemon at "{uri}". Check that its socket is '
+            f'active ("systemctl status virtqemud.socket", or "libvirtd.socket" '
+            f'on hosts that run the monolithic daemon) and that the URI names the '
             f'hypervisor this host actually runs. '
         )
     elif 'virConnectGetAllDomainStats' in stderr:
