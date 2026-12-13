@@ -13,7 +13,7 @@ back).
 """
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026101201'
+__version__ = '2026121301'
 
 import math
 import re
@@ -148,6 +148,11 @@ _TIME_UNITS_FULL = (
 # Picoseconds per second, the resolution the sub-second units of the tables above
 # are counted in so that seconds2human() can divide in whole numbers.
 _PICOS_PER_SECOND = 10**12
+
+# The sizes of month and week in the tables around here: seconds2human() caps the
+# months at 11 and then skips the weeks.
+_SECONDS_PER_MONTH = 2592000
+_SECONDS_PER_WEEK = 604800
 
 # Pre-computed time units for seconds2human (short names)
 _TIME_UNITS_SHORT = (
@@ -807,9 +812,20 @@ def seconds2human(seconds, keep_short=True, full_name=False):
     units = _TIME_UNITS_FULL if full_name else _TIME_UNITS_SHORT
 
     result = []
+    capped = False
     for name, count in units:
+        if capped and count == _SECONDS_PER_WEEK:
+            # the month left over below reads as days, not as '4W 4D'
+            continue
         if count >= 1:
             value, whole = divmod(whole, int(count))
+            if count == _SECONDS_PER_MONTH and value > 11:
+                # A year is 365 days and a month 30, so the last five days of a year
+                # make a twelfth month: 727 days came out as '1Y 12M'. That month
+                # is handed down and shown in days instead: '1Y 11M 32D'.
+                whole += (value - 11) * _SECONDS_PER_MONTH
+                value = 11
+                capped = True
         else:
             value, fraction = divmod(fraction, round(count * _PICOS_PER_SECOND))
         if value:

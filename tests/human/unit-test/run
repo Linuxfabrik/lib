@@ -161,6 +161,21 @@ class TestSeconds2Human(unittest.TestCase):
         self.assertEqual(human.seconds2human(-3661), '-1h 1m')
         self.assertEqual(human.seconds2human(-3661, keep_short=False), '-1h 1m 1s')
 
+    def test_no_twelfth_month(self):
+        # 365-day years and 30-day months leave up to 364 days after the years,
+        # which used to come out as a twelfth month ('1Y 12M')
+        day = 86400
+        self.assertEqual(human.seconds2human(359 * day), '11M 4W')
+        self.assertEqual(human.seconds2human(360 * day), '11M 30D')
+        self.assertEqual(human.seconds2human(364 * day), '11M 34D')
+        self.assertEqual(human.seconds2human(365 * day), '1Y')
+        self.assertEqual(human.seconds2human(727 * day), '1Y 11M')
+        self.assertEqual(human.seconds2human(727 * day, keep_short=False), '1Y 11M 32D')
+        self.assertEqual(
+            human.seconds2human(727 * day, full_name=True), '1year 11months'
+        )
+        self.assertEqual(human.seconds2human(730 * day), '2Y')
+
     def test_very_large(self):
         self.assertEqual(human.seconds2human(10**8), '3Y 2M')
 
