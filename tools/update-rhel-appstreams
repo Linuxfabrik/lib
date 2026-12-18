@@ -19,7 +19,7 @@ import lib.globals  # pylint: disable=C0413
 import lib.url  # pylint: disable=C0413
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026100101'
+__version__ = '2026121801'
 
 DESCRIPTION = """Creates the file "rhelappstreams.py" from the life cycle data Red Hat
 publishes for the Application Streams of Red Hat Enterprise Linux."""
@@ -40,6 +40,10 @@ SOURCE_FILES = ['modules.py', 'packages.py', 'systems.py']
 # vendor life cycle for most packages, so the tool aborts instead.
 MIN_MODULES = 50
 MIN_PACKAGES = 1000
+
+# `line-length` of `[tool.ruff]` in `pyproject.toml`, the generated file has to pass
+# `ruff format --check`.
+LINE_LENGTH = 88
 
 DATA_VERSION = '2026100101'  # adapt this if the layout of the generated file changes
 
@@ -143,6 +147,11 @@ def render(data):
 
     The output is already in the layout `ruff format` produces (see `render()` in
     `update-endoflifedate`). Keys are sorted, so a refresh only shows real changes.
+
+    An entry that does not fit into `LINE_LENGTH` is written the way `ruff format`
+    splits it, one tuple element per line. Without that the refresh pull request fails
+    the `ruff-format` hook as soon as Red Hat publishes a long enough package name.
+    Verified byte-for-byte against `ruff format` 0.17.7 on Fedora 44.
     """
     out = [HEADER]
     for major in sorted(data):
@@ -155,7 +164,15 @@ def render(data):
             out.append(f'        {kind!r}: {{\n')
             for name in sorted(data[major][kind]):
                 stream, end = data[major][kind][name]
-                out.append(f'            {name!r}: ({stream!r}, {end!r}),\n')
+                line = f'            {name!r}: ({stream!r}, {end!r}),\n'
+                if len(line.rstrip('\n')) > LINE_LENGTH:
+                    line = (
+                        f'            {name!r}: (\n'
+                        f'                {stream!r},\n'
+                        f'                {end!r},\n'
+                        '            ),\n'
+                    )
+                out.append(line)
             out.append('        },\n')
         out.append('    },\n')
     out.append('}\n')
