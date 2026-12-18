@@ -82,6 +82,87 @@ class TestExtractStr(unittest.TestCase):
         self.assertEqual(txt.extract_str('abcde', 'b', 'x', be_tolerant=False), '')
 
 
+class TestFilteredOut(unittest.TestCase):
+    BOTH = (('--match', ['a']), ('--ignore', ['b']))
+
+    def test_names_sorted_and_only_given_filter(self):
+        self.assertEqual(
+            txt.filtered_out(
+                '2 holds on this host',
+                ['curl', 'bash'],
+                [('--match', []), ('--ignore', ['.'])],
+            ),
+            '2 holds on this host (bash, curl), filtered out by `--ignore`.',
+        )
+
+    def test_both_filters_given(self):
+        self.assertEqual(
+            txt.filtered_out('1 map', ['mpatha'], self.BOTH),
+            '1 map (mpatha), filtered out by `--match` or `--ignore`.',
+        )
+
+    def test_more_names_than_limit(self):
+        self.assertEqual(
+            txt.filtered_out('9 volumes', ['d', 'c', 'b', 'a'], self.BOTH),
+            '9 volumes (a, b, c, ...), filtered out by `--match` or `--ignore`.',
+        )
+
+    def test_exactly_limit_names_has_no_ellipsis(self):
+        self.assertEqual(
+            txt.filtered_out('3 volumes', ['c', 'b', 'a'], self.BOTH, limit=3),
+            '3 volumes (a, b, c), filtered out by `--match` or `--ignore`.',
+        )
+
+    def test_duplicates_are_named_once(self):
+        self.assertEqual(
+            txt.filtered_out('3 pins', ['a', 'a', 'b'], [('--ignore', ['x'])]),
+            '3 pins (a, b), filtered out by `--ignore`.',
+        )
+
+    def test_no_names(self):
+        for names in ([], None, [''], ['  ']):
+            self.assertEqual(
+                txt.filtered_out(
+                    '3 mounts', names, [('--match', None), ('--ignore', ['x'])]
+                ),
+                '3 mounts, filtered out by `--ignore`.',
+            )
+
+    def test_no_filter_given_names_all(self):
+        self.assertEqual(
+            txt.filtered_out('3 mounts', ['a'], [('--match', None), ('--ignore', [])]),
+            '3 mounts (a), filtered out by `--match` or `--ignore`.',
+        )
+
+    def test_no_filters_at_all(self):
+        self.assertEqual(
+            txt.filtered_out('3 mounts', ['a'], []), '3 mounts (a), filtered out.'
+        )
+
+    def test_limit_zero_leaves_names_out(self):
+        self.assertEqual(
+            txt.filtered_out('3 mounts', ['a', 'b'], [('--ignore', ['x'])], limit=0),
+            '3 mounts, filtered out by `--ignore`.',
+        )
+
+    def test_invalid_limit_falls_back(self):
+        for limit in (None, 'x', -5):
+            result = txt.filtered_out(
+                '5 x', ['a', 'b', 'c', 'd'], [('--ignore', 1)], limit=limit
+            )
+            self.assertTrue(result.startswith('5 x'))
+            self.assertTrue(result.endswith(', filtered out by `--ignore`.'))
+
+    def test_hostile_names_stay_on_one_line_and_short(self):
+        result = txt.filtered_out(
+            '2 items', ['line one\nline two', 'x' * 500, 42], [('--ignore', ['x'])]
+        )
+        self.assertNotIn('\n', result)
+        self.assertIn('line one line two', result)
+        self.assertIn('42', result)
+        self.assertNotIn('x' * 41, result)
+
+
 class TestMatchRegex(unittest.TestCase):
     def test_match(self):
         ok, m = txt.match_regex(r'^abc$', 'abc')

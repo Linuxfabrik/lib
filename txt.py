@@ -18,7 +18,7 @@ intentionally left out and where to re-check it.
 """
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026102401'
+__version__ = '2026121801'
 
 import html
 import operator
@@ -377,6 +377,72 @@ def extract_str(s, from_txt, to_txt, include_fromto=False, be_tolerant=True):
     if include_fromto:
         return s[pos1:]
     return s[pos1 + len(from_txt) :]
+
+
+def filtered_out(what, names, filters, limit=3):
+    """
+    Build the sentence for a run whose filters dropped every item.
+
+    Such a run reports nothing, so the one line it prints has to say that the items
+    exist, a few of their names and which filter dropped them. Otherwise the reader
+    cannot tell a filter from a check that found nothing, nor see what is hidden
+    without a second run.
+
+    Parameters
+    ----------
+    what : str
+        How many items there are and where, e.g. `'2 holds on this host'`.
+    names : list
+        The names of the items. They are sorted, deduplicated, put on one line and
+        cut to 40 characters each. An empty list leaves the names out.
+    filters : list
+        `(parameter, value)` tuples of the filter parameters the caller offers, e.g.
+        `[('--match', args.MATCH), ('--ignore', args.IGNORE)]`. Only those with a
+        value that is true are named; if none is, all of them are.
+    limit : int, optional
+        How many names to print before `...`; `0` or less leaves the names out.
+        Defaults to `3`.
+
+    Returns
+    -------
+    str
+        The sentence, ending in a period.
+
+    Examples
+    --------
+    >>> filtered_out(
+    ...     '2 holds on this host',
+    ...     ['curl', 'bash'],
+    ...     [('--match', []), ('--ignore', ['.'])],
+    ... )
+    '2 holds on this host (bash, curl), filtered out by `--ignore`.'
+
+    >>> filtered_out(
+    ...     '9 volumes', ['d', 'c', 'b', 'a'], [('--match', ['x']), ('--ignore', ['y'])]
+    ... )
+    '9 volumes (a, b, c, ...), filtered out by `--match` or `--ignore`.'
+
+    >>> filtered_out('3 mounts', [], [('--match', None), ('--ignore', None)])
+    '3 mounts, filtered out by `--match` or `--ignore`.'
+    """
+    try:
+        limit = max(int(limit), 0)
+    except (TypeError, ValueError):
+        limit = 3
+    unique = sorted({shorten(' '.join(str(name).split()), 40) for name in names or []})
+    unique = [name for name in unique if name]
+    shown = shorten_list(unique, head=limit, tail=0)
+    given = [parameter for parameter, value in filters if value]
+    if not given:
+        given = [parameter for parameter, _ in filters]
+    sentence = str(what)
+    if shown and limit:
+        sentence += f' ({", ".join(shown)})'
+    if given:
+        sentence += ', filtered out by ' + ' or '.join(f'`{item}`' for item in given)
+    else:
+        sentence += ', filtered out'
+    return sentence + '.'
 
 
 def match_regex(regex, string, key=''):
