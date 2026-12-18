@@ -32,7 +32,9 @@ is exercised for:
 - function-specific edge cases (pagination/loop over products, missing keys).
 """
 
+import os
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -608,6 +610,157 @@ class TestGetSwissBackupSlots(InfomaniakTestCase):
         _, slots = infomaniak.get_swiss_backup_slots('ACC', 'TOK')
         self.assertIsNone(slots[0]['product_customer_name'])
         self.assertIsNone(slots[0]['product_tags'])
+
+
+# -----------------------------------------------------------------------------
+# Local cache (cache_expire)
+# -----------------------------------------------------------------------------
+
+
+class TestCache(InfomaniakTestCase):
+    """`lib.cache` is replaced by a dict, so no SQLite file is ever touched."""
+
+    def patch_cache(self):
+        store = {}
+
+        def fake_get(key, **kwargs):
+            return store.get(key, False)
+
+        def fake_set(key, value, expire=0, **kwargs):
+            store[key] = value
+            return True
+
+        for name, fake in (('get', fake_get), ('set', fake_set)):
+            patcher = mock.patch.object(infomaniak.cache, name, side_effect=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # no lock file either: without a path, _fetch_lock() proceeds unlocked
+        patcher = mock.patch.object(
+            infomaniak.db_sqlite, 'get_db_path', return_value=(False, 'no path')
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return store
+
+    def _side(self, uri, **kwargs):
+        if 'account_id' in uri:
+            return ok(PRODUCTS_SUCCESS)
+        return ok(fresh_slots())
+
+    def test_cache_is_off_by_default(self):
+        store = self.patch_cache()
+        m = self.patch_fetch(side_effect=self._side)
+        infomaniak.get_swiss_backup_products('ACC', 'TOK')
+        infomaniak.get_swiss_backup_products('ACC', 'TOK')
+        self.assertEqual(m.call_count, 2)
+        self.assertEqual(store, {})
+
+    def test_second_call_is_served_from_the_cache(self):
+        self.patch_cache()
+        m = self.patch_fetch(side_effect=self._side)
+        first = infomaniak.get_swiss_backup_slots('ACC', 'TOK', cache_expire=10)
+        calls = m.call_count
+        second = infomaniak.get_swiss_backup_slots('ACC', 'TOK', cache_expire=10)
+        self.assertEqual(m.call_count, calls)
+        self.assertEqual(first, second)
+
+    def test_products_and_slots_share_the_product_list(self):
+        self.patch_cache()
+        m = self.patch_fetch(side_effect=self._side)
+        infomaniak.get_swiss_backup_products('ACC', 'TOK', cache_expire=10)
+        infomaniak.get_swiss_backup_slots('ACC', 'TOK', cache_expire=10)
+        product_calls = [c for c in m.call_args_list if 'account_id' in c.args[0]]
+        self.assertEqual(len(product_calls), 1)
+
+    def test_another_token_is_not_answered_from_the_cache(self):
+        self.patch_cache()
+        m = self.patch_fetch(side_effect=self._side)
+        infomaniak.get_swiss_backup_products('ACC', 'TOK', cache_expire=10)
+        infomaniak.get_swiss_backup_products('ACC', 'OTHER', cache_expire=10)
+        self.assertEqual(m.call_count, 2)
+
+    def test_token_is_not_stored_in_the_cache(self):
+        store = self.patch_cache()
+        self.patch_fetch(side_effect=self._side)
+        infomaniak.get_swiss_backup_products('ACC', 'TOK-linuxfabrik', cache_expire=10)
+        self.assertTrue(store)
+        for key, value in store.items():
+            self.assertNotIn('TOK-linuxfabrik', key)
+            self.assertNotIn('TOK-linuxfabrik', value)
+
+    def test_failures_are_not_cached(self):
+        store = self.patch_cache()
+        self.patch_fetch(return_value=(False, 'HTTP error "429 Too Many Requests"'))
+        infomaniak.get_swiss_backup_products('ACC', 'TOK', cache_expire=10)
+        self.assertEqual(store, {})
+
+    def test_api_errors_are_not_cached(self):
+        store = self.patch_cache()
+        self.patch_fetch(return_value=ok({'result': 'error'}))
+        infomaniak.get_swiss_backup_products('ACC', 'TOK', cache_expire=10)
+        self.assertEqual(store, {})
+
+    def test_rate_limited_run_keeps_what_it_got(self):
+        """A run that fails halfway leaves its answers for the next run."""
+        self.patch_cache()
+        answers = [ok(PRODUCTS_SUCCESS), ok(fresh_slots()), (False, 'HTTP error 429')]
+        m = self.patch_fetch(side_effect=answers)
+        success, _ = infomaniak.get_swiss_backup_slots('ACC', 'TOK', cache_expire=10)
+        self.assertFalse(success)
+        self.assertEqual(m.call_count, 3)
+        m.side_effect = self._side
+        success, _ = infomaniak.get_swiss_backup_slots('ACC', 'TOK', cache_expire=10)
+        self.assertTrue(success)
+        # only the slot request that failed before is sent again
+        self.assertEqual(m.call_count, 4)
+
+    def test_lock_is_taken_and_released_around_a_fetch(self):
+        self.patch_cache()
+        self.patch_fetch(side_effect=self._side)
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = os.path.join(tmp, 'infomaniak.lock')
+            with mock.patch.object(
+                infomaniak.db_sqlite, 'get_db_path', return_value=(True, lock_path)
+            ):
+                success, _ = infomaniak.get_swiss_backup_products(
+                    'ACC', 'TOK', cache_expire=10
+                )
+                self.assertTrue(success)
+                self.assertTrue(os.path.exists(lock_path))
+                # released: a second lock on the same file must not block
+                with infomaniak._fetch_lock():
+                    pass
+
+    def test_unopenable_lock_file_does_not_stop_the_fetch(self):
+        self.patch_cache()
+        self.patch_fetch(side_effect=self._side)
+        with mock.patch.object(
+            infomaniak.db_sqlite,
+            'get_db_path',
+            return_value=(True, '/nonexistent-dir/infomaniak.lock'),
+        ):
+            success, _ = infomaniak.get_swiss_backup_products(
+                'ACC', 'TOK', cache_expire=10
+            )
+        self.assertTrue(success)
+
+    def test_cache_hit_needs_no_lock(self):
+        self.patch_cache()
+        self.patch_fetch(side_effect=self._side)
+        infomaniak.get_swiss_backup_products('ACC', 'TOK', cache_expire=10)
+        with mock.patch.object(infomaniak, '_fetch_lock') as lock:
+            infomaniak.get_swiss_backup_products('ACC', 'TOK', cache_expire=10)
+        lock.assert_not_called()
+
+    def test_unreadable_cache_entry_is_fetched_again(self):
+        self.patch_cache()
+        m = self.patch_fetch(side_effect=self._side)
+        with mock.patch.object(infomaniak.cache, 'get', return_value='{not json'):
+            success, _ = infomaniak.get_swiss_backup_products(
+                'ACC', 'TOK', cache_expire=10
+            )
+        self.assertTrue(success)
+        self.assertEqual(m.call_count, 1)
 
 
 if __name__ == '__main__':
