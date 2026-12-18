@@ -745,9 +745,9 @@ pymysql==1.2.4 \
     --hash=sha256:491558165b8e11f3644c5f9cfb30cc9c9111ffd54e53d3aa91b9a0a20be2294f \
     --hash=sha256:e169bed906168fffd0088925f45b3df024c2775c6fd128da0df773d47c458840
     # via -r ../../requirements.in
-pypsrp==0.9.1 \
-    --hash=sha256:1217b03397589f8e77c98dc9d2a4af2abc34a89ccc15efd4b6758ec76eb1bb7d \
-    --hash=sha256:3ad41285739d5f8107dd8277ae00e86ee44153aae5e82fb578ac8048307e0d12
+pypsrp==0.10.0 \
+    --hash=sha256:390a7a08449e18d27d3a1431fbcebab3d8fd9bf56de09dd5fa6a176075733405 \
+    --hash=sha256:7d86b37d3016f65f043a9de14d53433111ad11fcb422f743a10821725edeac36
     # via -r ../../requirements.in
 pyspnego==0.12.2 \
     --hash=sha256:04e7c9260ced15197b3f42b891ffa30fa98c37bb09372c5c2bf927bcdfe30b53 \
@@ -800,6 +800,7 @@ urllib3==2.8.0 \
     --hash=sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63
     # via
     #   docker
+    #   pypsrp
     #   requests
     #   testcontainers
 wrapt==2.5.0 \
