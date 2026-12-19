@@ -26,7 +26,7 @@ deduplicates where it says so.
 """
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026121801'
+__version__ = '2026121901'
 
 import collections
 import datetime
@@ -1323,8 +1323,11 @@ def _read_journald(unit, position, max_lines, since, timeout):
     """Read the entries a unit logged since `position`, resuming at a journal cursor."""
     cursor = position.get('cursor') if position else None
     # `cursor` moves on to the one journalctl prints below; whether the caller
-    # passed one in decides how --lines= behaves and how a cut is detected
+    # passed one in decides where the read starts
     resumed = bool(cursor)
+    # Only a read of the current boot, which names no starting point, is capped by
+    # journalctl itself, see below. It decides how a cut is detected.
+    capped_by_journalctl = bool(max_lines) and not resumed and not since
     cmd = [
         'journalctl',
         '--no-pager',
@@ -1342,13 +1345,17 @@ def _read_journald(unit, position, max_lines, since, timeout):
         # Without a stored position and without a window the caller named, the
         # current boot is the one bounded answer that needs no clock arithmetic.
         cmd.append('--boot')
-    if max_lines and not resumed:
-        # Without a cursor journalctl jumps back from the end, so --lines= keeps the
-        # most recent entries. After a cursor it reads forward from there and stops
-        # after N, which are the oldest ones, and the cursor it prints then follows
-        # them: a busy unit would fall further behind on every run. The cap is applied
-        # below instead. Verified against systemd 259, src/journal/journalctl-show.c,
-        # seek_journal().
+    if capped_by_journalctl:
+        # Without a starting point journalctl jumps back from the end, so --lines=
+        # keeps the most recent entries. After a cursor it reads forward from there
+        # and stops after N, which are the oldest ones, and the cursor it prints then
+        # follows them: a busy unit would fall further behind on every run. After
+        # --since= it depends on the version: systemd 239 and 252 seek to that time
+        # and stop after the N oldest entries as well, later ones jump back from the
+        # end. In both cases the cap is applied below instead. Verified against
+        # systemd 239 on RHEL 8 (src/journal/journalctl.c), systemd 252 on Rocky 9,
+        # systemd 257 on Debian 13 and systemd 259 on Fedora 44
+        # (src/journal/journalctl-show.c, seek_journal()).
         cmd.append(f'--lines={max_lines}')
     success, result = shell.shell_exec(
         cmd,
@@ -1421,11 +1428,11 @@ def _read_journald(unit, position, max_lines, since, timeout):
         'restarted': False,
         # Neither storage has a rotation of its own a caller could ask for.
         'rotated': [],
-        # After a cursor every entry was read and the cap dropped the oldest; without
-        # one journalctl applied the cap itself, and a full result may have been cut.
-        'truncated': read > len(lines)
-        if resumed
-        else bool(max_lines) and len(lines) >= max_lines,
+        # Where journalctl applied the cap itself, a full result may have been cut;
+        # otherwise every entry was read and the cap dropped the oldest.
+        'truncated': len(lines) >= max_lines
+        if capped_by_journalctl
+        else read > len(lines),
     }
 
 
@@ -1588,8 +1595,9 @@ def read(
         past everything that was there, so the lines a cap dropped do not come back on the next
         run. Defaults to None, which is no cap. Where rotated files are read as well, the cap
         applies to all of them together rather than to each one. A unit resumed at a cursor
-        hands over everything logged since, and the cap is applied to that, so a unit that
-        logged a lot while the caller was not running costs a correspondingly long read.
+        or read from `since` hands over everything logged from there on, and the cap is
+        applied to that, so a unit that logged a lot in that time costs a correspondingly
+        long read.
     rotated : int, optional
         How many rotated predecessors of a file source to read ahead of it, most recent first.
         Defaults to 0, which reads the file alone. Only a read that has no `position` honours

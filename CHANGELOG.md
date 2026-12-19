@@ -94,7 +94,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 * icinga.py: `api_post()`, `build_icingaweb2_url()`, `get_service()`
 * infomaniak.py: `get_swiss_backup_slots()` applies the proxy, TLS and timeout settings to the products request too
 * jitsi.py: `get_data()` returns a `(False, message)` pair on failure, not a triple
-* logsource.py: `read()` no longer loses lines at a rotation or when daylight saving time ends, `timestamp()`
+* logsource.py: `read()` no longer loses lines at a rotation or when daylight saving time ends and returns the most recent entries of a busy systemd unit on RHEL 8 and 9 as well, `timestamp()`
 * lvm.py: `parse_report()`
 * mail.py: `send()`
 * net.py: `fetch()` returns the answer instead of the encrypted data with `tls=True` and no longer waits forever, not even for the name server, `fetch_socket()`, `get_proxy()`, `FAMILIYSTR`

@@ -1213,6 +1213,33 @@ class TestReadJournald(unittest.TestCase):
             _, result = lib.logsource.read('systemd:sshd', max_lines=2)
         self.assertTrue(result['truncated'])
 
+    def test_cap_after_since_keeps_the_most_recent(self):
+        # systemd 239 and 252 answer `--since=... --lines=N` with the N oldest
+        # entries, so the cap is applied to what came back
+        stdout = (
+            ''.join(
+                f'2026-08-28T15:26:1{i}+02:00 host sshd[1]: line {i}\n'
+                for i in range(5)
+            )
+            + f'-- cursor: {self.CURSOR}\n'
+        )
+        with self.shell(stdout) as mock:
+            _, result = lib.logsource.read('systemd:sshd', max_lines=2, since='-8h')
+        cmd = mock.call_args[0][0]
+        self.assertFalse([arg for arg in cmd if arg.startswith('--lines')])
+        self.assertEqual([line[-6:] for line in result['lines']], ['line 3', 'line 4'])
+        self.assertTrue(result['truncated'])
+        self.assertEqual(result['position']['cursor'], self.CURSOR)
+
+    def test_cap_after_since_not_reached(self):
+        stdout = (
+            f'2026-08-28T15:26:10+02:00 host sshd[1]: only\n-- cursor: {self.CURSOR}\n'
+        )
+        with self.shell(stdout):
+            _, result = lib.logsource.read('systemd:sshd', max_lines=2, since='-8h')
+        self.assertEqual(len(result['lines']), 1)
+        self.assertFalse(result['truncated'])
+
     def test_cap_without_a_cursor_is_left_to_journalctl(self):
         # without a cursor journalctl jumps back from the end, which keeps the most
         # recent entries
