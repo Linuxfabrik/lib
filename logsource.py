@@ -26,7 +26,7 @@ deduplicates where it says so.
 """
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026112404'
+__version__ = '2026121801'
 
 import collections
 import datetime
@@ -1263,6 +1263,8 @@ def _read_open_file(path, handle, raw, position, allowed_roots, max_lines, rotat
         'kind': KIND_FILE,
         'label': path,
         'lines': list(lines),
+        # when the file was last written to, from the same handle as `size`
+        'mtime': file_stat.st_mtime,
         # What the consumer hears about the file: a rotated predecessor that could not be
         # read, a read that was stopped by its budget, and lines that were cut.
         'notice': ' '.join(notice),
@@ -1615,6 +1617,10 @@ def read(
             - `label` (`str`): the source in words, for a consumer that reports where it read.
             - `lines` (`list` of `str`): the new lines, without their line endings, and for a
               container without the timestamp the engine prefixes them with.
+            - `mtime` (`float`): for a file only, when it was last written to, in seconds since
+              the epoch and taken from the handle it was read from, like `size`. An
+              application that stamps its lines in a time zone of its own, without saying
+              which, gives that zone away by how far its last line is from this moment.
             - `notice` (`str`): what the source said about the read itself rather than about what
               was logged, for example that it only showed what the caller is allowed to see.
               Empty where there is nothing to report. A source that says so and returns nothing

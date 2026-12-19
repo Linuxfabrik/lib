@@ -697,6 +697,11 @@ class TestReadFile(unittest.TestCase):
         self.write('one\ntwo\n', 'w')
         self.assertEqual(self.read()['size'], len('one\ntwo\n'))
 
+    def test_mtime_comes_from_the_handle_read(self):
+        self.write('one\n', 'w')
+        os.utime(self.path, (1700000000, 1700000000))
+        self.assertEqual(self.read()['mtime'], 1700000000)
+
     def test_line_without_trailing_newline_waits_for_its_end(self):
         # the writer is in the middle of the line, so it is not handed out yet
         self.write('no newline at eof', 'w')

@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 * icinga.py: `director_*()` functions that read the Icinga Director configuration through `icingacli`, resolve the per-host overrides of service variables, tell which variables reach a check command and compare the Director with a basket
 * infomaniak.py: `get_swiss_backup_products()` and `get_swiss_backup_slots()` take `cache_expire` and keep API answers in a local cache
 * logsource.py: `find_units()` finds the systemd units of a service by their unit files, `group_lines()` groups log lines by what they say or by who caused them, `describe_groups()` renders the groups for a listing, `describe_sources()` sums up a directory with many log files in one line, `since_last()` keeps only the lines written since the last of a set of markers, `covered_since()` tells when a capped read starts too late
+* logsource.py: `read()` returns when a file was last written to (`mtime`), next to its `size`
 * lvm.py: `get_logical_volumes()` returns `raid_sync_action` and `sync_percent`
 * openmetrics.py: `fetch()` reads a `/metrics` endpoint in the format it answers with, `get_sum()` adds up a metric across its labels
 * redfish.py: `get_chassis()` and `get_systems()` return `Status_Conditions`, the reasons a resource gives for its health; `get_chassis()` also `Links_ComputerSystems`, `get_systems()` also the HPE iLO and Dell iDRAC subsystem health (`Subsystem_Health`)
