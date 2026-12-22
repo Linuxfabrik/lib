@@ -250,6 +250,34 @@ class TestNow(unittest.TestCase):
     def test_datetime_type(self):
         self.assertIsInstance(t.now('datetime'), datetime.datetime)
 
+    def test_iso_utc_is_the_current_time_in_utc(self):
+        # read back as UTC, the string is this very moment, whatever zone the host is in
+        epoch = t.timestr2epoch(t.now('iso-utc'), tzinfo=datetime.timezone.utc)
+        self.assertLess(abs(_time.time() - epoch), 2)
+
+    @unittest.skipUnless(
+        hasattr(_time, 'tzset'), 'time.tzset() does not exist on Windows'
+    )
+    def test_iso_utc_does_not_follow_the_local_zone(self):
+        saved_tz = os.environ.get('TZ')
+        os.environ['TZ'] = 'CET-1CEST,M3.5.0,M10.5.0/3'
+        _time.tzset()
+        try:
+            # the age of a UTC timestamp 14 minutes old: right against 'iso-utc',
+            # off by the UTC offset of the host against 'iso'
+            stamp = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
+                minutes=14
+            )
+            stamp = stamp.strftime('%Y-%m-%d %H:%M:%S')
+            self.assertLess(abs(t.timestrdiff(t.now('iso-utc'), stamp) - 840), 2)
+            self.assertGreater(t.timestrdiff(t.now('iso'), stamp), 3600)
+        finally:
+            if saved_tz is None:
+                os.environ.pop('TZ', None)
+            else:
+                os.environ['TZ'] = saved_tz
+            _time.tzset()
+
 
 class TestMacro2Timestr(unittest.TestCase):
     def test_passthrough_without_macro(self):

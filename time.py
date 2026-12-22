@@ -11,7 +11,7 @@
 """Provides datetime functions."""
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026101202'
+__version__ = '2026122201'
 
 import datetime
 import email.utils
@@ -239,16 +239,21 @@ def now(as_type=''):
     - datetime.datetime object in local time ('datetime')
     - datetime.datetime object in UTC, naive ('utc')
     - ISO string 'YYYY-MM-DD HH:MM:SS' in local time ('iso')
+    - ISO string 'YYYY-MM-DD HH:MM:SS' in UTC ('iso-utc')
 
     Use 'utc' for fields that are defined as UTC by spec (x509
     `notBefore` / `notAfter`, HTTP `Date`, RFC 3339 timestamps, ...).
     Returned as naive (no tzinfo) so it drops in wherever the
     callee expects a naive datetime.
 
+    Use 'iso-utc' to tell the age of a timestamp a remote system dates in UTC
+    (`timestrdiff(now(as_type='iso-utc'), timestamp)`). Against 'iso', such an age is
+    off by the UTC offset of the host.
+
     Parameters
     ----------
     as_type : str, optional
-        '', 'epoch', 'float', 'datetime', 'utc' or 'iso'. Defaults to ''.
+        '', 'epoch', 'float', 'datetime', 'utc', 'iso' or 'iso-utc'. Defaults to ''.
 
     Returns
     -------
@@ -267,6 +272,8 @@ def now(as_type=''):
     datetime.datetime(2020, 4, 9, 9, 1, 41, 228752)
     >>> now(as_type='iso')
     '2020-04-09 11:31:24'
+    >>> now(as_type='iso-utc')
+    '2020-04-09 09:31:24'
     """
     if as_type == 'datetime':
         return datetime.datetime.now()
@@ -274,6 +281,10 @@ def now(as_type=''):
         return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     if as_type == 'iso':
         return datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    if as_type == 'iso-utc':
+        return datetime.datetime.now(datetime.timezone.utc).strftime(
+            '%Y-%m-%d %H:%M:%S'
+        )
     if as_type == 'float':
         return time.time()
     return int(time.time())
