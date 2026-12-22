@@ -10,6 +10,7 @@
 
 """Unit tests for lib.txt. Pure functions, no fixtures or containers."""
 
+import re
 import sys
 import time
 import unittest
@@ -161,6 +162,60 @@ class TestFilteredOut(unittest.TestCase):
         self.assertIn('line one line two', result)
         self.assertIn('42', result)
         self.assertNotIn('x' * 41, result)
+
+
+class TestIsWanted(unittest.TestCase):
+    MATCH = (re.compile('^web'), re.compile('^app'))
+    IGNORE = (re.compile('02$'),)
+
+    def test_no_filter_keeps_everything(self):
+        self.assertTrue(txt.is_wanted('web01'))
+        self.assertTrue(txt.is_wanted('web01', [], []))
+        self.assertTrue(txt.is_wanted('web01', None, None))
+
+    def test_match_keeps_only_what_one_expression_hits(self):
+        self.assertTrue(txt.is_wanted('web01', self.MATCH))
+        self.assertTrue(txt.is_wanted('app01', self.MATCH))
+        self.assertFalse(txt.is_wanted('db01', self.MATCH))
+
+    def test_ignore_drops_what_one_expression_hits(self):
+        self.assertTrue(txt.is_wanted('web01', ignore=self.IGNORE))
+        self.assertFalse(txt.is_wanted('web02', ignore=self.IGNORE))
+
+    def test_ignore_wins_over_match(self):
+        self.assertTrue(txt.is_wanted('web01', self.MATCH, self.IGNORE))
+        self.assertFalse(txt.is_wanted('web02', self.MATCH, self.IGNORE))
+        self.assertFalse(txt.is_wanted('db02', self.MATCH, self.IGNORE))
+
+    def test_the_expression_is_searched_for_not_matched_from_the_start(self):
+        self.assertTrue(txt.is_wanted('my-web01', [re.compile('web')]))
+        self.assertFalse(txt.is_wanted('my-web01', [re.compile('^web')]))
+
+    def test_one_of_several_names_is_enough_to_keep(self):
+        names = ('/dev/sda', 'sda')
+        self.assertTrue(txt.is_wanted(names, [re.compile('^sda$')]))
+        self.assertFalse(txt.is_wanted(names, [re.compile('^sdb$')]))
+
+    def test_one_of_several_names_is_enough_to_drop(self):
+        names = ['198.51.100.7', 'sw01.example.com']
+        self.assertFalse(txt.is_wanted(names, ignore=[re.compile('^sw01')]))
+        self.assertFalse(
+            txt.is_wanted(names, [re.compile('^198')], [re.compile('^sw01')])
+        )
+
+    def test_a_missing_name_counts_as_an_empty_string(self):
+        self.assertTrue(txt.is_wanted(None))
+        self.assertFalse(txt.is_wanted(None, [re.compile('.')]))
+        self.assertTrue(txt.is_wanted(None, [re.compile('^$')]))
+        self.assertTrue(txt.is_wanted(('web01', None), [re.compile('^web')]))
+
+    def test_a_name_that_is_not_a_string_is_converted(self):
+        self.assertTrue(txt.is_wanted(8080, [re.compile('^80')]))
+        self.assertFalse(txt.is_wanted(b'web02', ignore=self.IGNORE))
+
+    def test_no_names_pass_ignore_but_not_match(self):
+        self.assertTrue(txt.is_wanted([], ignore=self.IGNORE))
+        self.assertFalse(txt.is_wanted([], self.MATCH))
 
 
 class TestMatchRegex(unittest.TestCase):

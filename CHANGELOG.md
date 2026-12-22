@@ -24,7 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 * redfish.py: `get_chassis()` and `get_systems()` return `Status_Conditions`, the reasons a resource gives for its health; `get_chassis()` also `Links_ComputerSystems`, `get_systems()` also the HPE iLO and Dell iDRAC subsystem health (`Subsystem_Health`)
 * systemd.py: why a unit failed (`failure_reason()`, `get_failure_reasons()`), the last lines it wrote to the journal (`get_log_lines()`) and the command that shows the rest (`journalctl_command()`)
 * time.py: `now()` takes `as_type='iso-utc'`, the current time in UTC as `YYYY-MM-DD HH:MM:SS`
-* txt.py: `filtered_out()` builds the sentence for a run whose filters dropped every item, naming a few of them and the filter that was given
+* txt.py: `filtered_out()` builds the sentence for a run whose filters dropped every item, and `is_wanted()` tells whether an item passes `--match` and `--ignore`
 * url.py: `split_basic_auth()` takes `password`, for a URL that names only the user
 
 

@@ -18,7 +18,7 @@ intentionally left out and where to re-check it.
 """
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026121801'
+__version__ = '2026122201'
 
 import html
 import operator
@@ -443,6 +443,59 @@ def filtered_out(what, names, filters, limit=3):
     else:
         sentence += ', filtered out'
     return sentence + '.'
+
+
+def is_wanted(names, match=None, ignore=None):
+    """
+    Tell whether an item passes the `--match` and `--ignore` filters of a check.
+
+    `--match` includes and is applied first, `--ignore` excludes and wins: an item hit
+    by `--ignore` is dropped even if it also matches `--match`. An empty or missing
+    filter does not filter. The expressions are searched for, not matched from the
+    start, so a caller that wants the whole name anchors them with `^` and `$`.
+
+    An item may go by several names, such as a device path and its short name. Then
+    one name matching `--match` is enough to keep the item, and one name matching
+    `--ignore` is enough to drop it.
+
+    Parameters
+    ----------
+    names : str or list or set or tuple
+        The name of the item, or all the names it goes by. A name that is `None`
+        counts as an empty string, anything else that is not a string is converted.
+    match : list, optional
+        Compiled regular expressions, as `compile_regex()` returns them, of which at
+        least one has to hit. Defaults to `None` (keep everything).
+    ignore : list, optional
+        Compiled regular expressions of which none may hit. Defaults to `None` (drop
+        nothing).
+
+    Returns
+    -------
+    bool
+        True if the item is to be kept.
+
+    Examples
+    --------
+    >>> match = [re.compile('^web')]
+    >>> ignore = [re.compile('02$')]
+    >>> is_wanted('web01', match, ignore)
+    True
+    >>> is_wanted('web02', match, ignore)
+    False
+    >>> is_wanted('db01', match, ignore)
+    False
+    >>> is_wanted(('/dev/sda', 'sda'), ignore=[re.compile('^sda$')])
+    False
+    >>> is_wanted('anything')
+    True
+    """
+    if not isinstance(names, (list, set, tuple)):
+        names = (names,)
+    names = ['' if name is None else to_text(name) for name in names]
+    if match and not any(regex.search(name) for regex in match for name in names):
+        return False
+    return not any(regex.search(name) for regex in ignore or () for name in names)
 
 
 def match_regex(regex, string, key=''):
