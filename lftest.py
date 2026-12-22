@@ -10,6 +10,7 @@
 
 """Provides test functions for unit tests."""
 
+import atexit
 import contextlib
 import json
 import os
@@ -22,7 +23,7 @@ import tempfile
 from . import base, disk, shell
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026112201'
+__version__ = '2026122201'
 
 
 def attach_each(test_class, items, action, id_func=str):
@@ -903,6 +904,56 @@ def run_mysql_compatible_from_containerfile(
 # being migrated in the same release that introduces the rename.
 run_mariadb = run_mysql_compatible
 run_mariadb_from_containerfile = run_mysql_compatible_from_containerfile
+
+
+def shift_fixture(name, change, source='stdout'):
+    """
+    Write a changed copy of a fixture for this run and return where it is.
+
+    A fixture whose verdict depends on how far its dates are from today goes stale
+    the day after its capture. Such a fixture is copied per run, with `change`
+    moving its dates to the moment of the run, so the expected state holds on any
+    day. The copy lives in `shifted-<pid>/` next to the calling `run` script: below
+    `unit-test/`, the only place `--test` reads from, and in a directory of this
+    process, so parallel runs do not delete each other's files. The directory is
+    removed when the process ends.
+
+    Parameters
+    ----------
+    name : str
+        File name of the fixture.
+    change : callable
+        Gets the text of the fixture and returns the text of the copy.
+    source : str, optional
+        Directory of the fixture, relative to the calling script.
+        Defaults to `'stdout'`.
+
+    Returns
+    -------
+    str
+        Path of the copy relative to the calling script, e.g.
+        `'shifted-4711/snapshots'`, for the `test` key of a test case.
+
+    Examples
+    --------
+    >>> stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 1800))
+    >>> shifted = shift_fixture(
+    ...     'snapshots',
+    ...     lambda text: re.sub('"time":"[^"]+"', f'"time":"{stamp}"', text),
+    ... )
+    >>> TESTS = [{'id': 'ok-recent-snapshot', 'test': f'{shifted},,0'}]
+    """
+    here = os.path.dirname(os.path.realpath(sys.argv[0]))
+    directory = f'shifted-{os.getpid()}'
+    target = os.path.join(here, directory)
+    if not os.path.isdir(target):
+        os.makedirs(target)
+        atexit.register(shutil.rmtree, target, ignore_errors=True)
+    with open(os.path.join(here, source, name), encoding='utf-8') as f:
+        content = f.read()
+    with open(os.path.join(target, name), 'w', encoding='utf-8') as f:
+        f.write(change(content))
+    return f'{directory}/{name}'
 
 
 def _read_fixture(value):

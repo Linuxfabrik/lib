@@ -438,6 +438,46 @@ class TestFixtureConfinement(unittest.TestCase):
         self.assertNotIn('$leak$', stdout)
 
 
+class TestShiftFixture(unittest.TestCase):
+    """shift_fixture(): a changed copy per run, next to the calling script."""
+
+    def setUp(self):
+        self._argv0 = sys.argv[0]
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        os.makedirs(os.path.join(self.tmp, 'stdout'))
+        with open(os.path.join(self.tmp, 'stdout', 'dated'), 'w') as f:
+            f.write('seen: 2026-01-01')
+        sys.argv[0] = os.path.join(self.tmp, 'run')
+
+    def tearDown(self):
+        sys.argv[0] = self._argv0
+
+    def test_the_copy_is_changed_and_the_fixture_is_not(self):
+        path = lftest.shift_fixture(
+            'dated', lambda text: text.replace('01-01', '06-30')
+        )
+        self.assertEqual(path, f'shifted-{os.getpid()}/dated')
+        with open(os.path.join(self.tmp, path)) as f:
+            self.assertEqual(f.read(), 'seen: 2026-06-30')
+        with open(os.path.join(self.tmp, 'stdout', 'dated')) as f:
+            self.assertEqual(f.read(), 'seen: 2026-01-01')
+
+    def test_several_fixtures_share_the_directory_of_the_run(self):
+        os.makedirs(os.path.join(self.tmp, 'other'))
+        with open(os.path.join(self.tmp, 'other', 'second'), 'w') as f:
+            f.write('x')
+        first = lftest.shift_fixture('dated', str.upper)
+        second = lftest.shift_fixture('second', str.upper, source='other')
+        self.assertEqual(os.path.dirname(first), os.path.dirname(second))
+        with open(os.path.join(self.tmp, second)) as f:
+            self.assertEqual(f.read(), 'X')
+
+    def test_a_missing_fixture_raises(self):
+        with self.assertRaises(OSError):
+            lftest.shift_fixture('gone', str.upper)
+
+
 class TestFixtureRoot(unittest.TestCase):
     """fixture_root(): a configuration root counts only inside unit-test/."""
 

@@ -46,7 +46,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 * db_mysql.py: `check_privileges()` takes `database`
 * disk.py: `get_private_dir()`, `open_file()`, `resolve_trusted_path()`, `resolve_trusted_tree()`; `grep_file()` and `read_csv()` take `allowed_roots` and `nofollow`; `get_block_devices()` and `get_real_disks()` list `mount_points`; `get_fingerprint()` takes an open file
 * endoflifedate.py: offline data for Debian, Ubuntu, Windows and Windows Server
-* lftest.py: `fixture_root()`
+* lftest.py: `fixture_root()`, and `shift_fixture()` writes a per-run copy of a fixture with its dates moved to today
 * logsource.py: `systemd_booted()`; `read()` returns the `size` of a file
 * lynis.py: the report of a Lynis audit, with its findings and suggestions
 * net.py: `getaddrinfo()` with a timeout; `fetch()` and `fetch_socket()` take `max_bytes` and `deadline`
