@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 * logsource.py: `read()` returns when a file was last written to (`mtime`), next to its `size`
 * lvm.py: `get_logical_volumes()` returns `raid_sync_action` and `sync_percent`
 * openmetrics.py: `fetch()` reads a `/metrics` endpoint in the format it answers with, `get_sum()` adds up a metric across its labels
+* openstack.py: `is_budget_spent()` tells whether the time budget of a connection is spent
 * redfish.py: `get_chassis()` and `get_systems()` return `Status_Conditions`, the reasons a resource gives for its health; `get_chassis()` also `Links_ComputerSystems`, `get_systems()` also the HPE iLO and Dell iDRAC subsystem health (`Subsystem_Health`)
 * systemd.py: why a unit failed (`failure_reason()`, `get_failure_reasons()`), the last lines it wrote to the journal (`get_log_lines()`) and the command that shows the rest (`journalctl_command()`)
 * time.py: `now()` takes `as_type='iso-utc'`, the current time in UTC as `YYYY-MM-DD HH:MM:SS`

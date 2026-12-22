@@ -19,7 +19,7 @@ speaks, so reaching a service needs no client library of that service.
 """
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026100901'
+__version__ = '2026122201'
 
 import datetime
 import hashlib
@@ -215,9 +215,9 @@ def _fetch(conn, target, data=None, header=None, method=None, retries=0):
     Nothing is parsed here: a HEAD carries its answer in the headers and has no body at all,
     so the JSON step belongs to the callers that expect one.
     """
-    remaining = conn['deadline'] - time.monotonic()
-    if remaining < MIN_REQUEST_TIMEOUT:
+    if is_budget_spent(conn):
         return (False, 'the time budget of this run is spent', 0)
+    remaining = conn['deadline'] - time.monotonic()
     success, result = url.fetch(
         target,
         cacert=conn['cacert'],
@@ -558,3 +558,31 @@ def fetch_json(conn, service_type, path, header=None, retries=0, extended=False)
         result['response_json'] = document
         return (True, result)
     return (True, document)
+
+
+def is_budget_spent(conn):
+    """
+    Tell whether the time budget of a connection is spent.
+
+    Every request of a connection draws on the one budget `connect()` was given. Once less
+    than `MIN_REQUEST_TIMEOUT` seconds are left, `fetch()` and `fetch_json()` refuse to send
+    another request. A caller that reads many items uses this to stop in time, and to tell a
+    request that failed for lack of time from one the cloud refused.
+
+    Parameters
+    ----------
+    conn : dict
+        A connection returned by `connect()`.
+
+    Returns
+    -------
+    bool
+        True if no further request would be sent.
+
+    Examples
+    --------
+    >>> success, result = openstack.fetch(conn, 'object-store', '/backups')
+    >>> if not success and openstack.is_budget_spent(conn):
+    ...     truncated = True
+    """
+    return conn['deadline'] - time.monotonic() < MIN_REQUEST_TIMEOUT

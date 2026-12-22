@@ -773,6 +773,14 @@ class TestFetchJson(OpenStackTestCase):
         self.assertIn('time budget', result)
         self.assertEqual(self.fetch.calls, [])
 
+    def test_the_budget_is_spent_once_less_than_a_request_fits(self):
+        conn = self.connect([])
+        self.assertFalse(openstack.is_budget_spent(conn))
+        conn['deadline'] = time.monotonic() + openstack.MIN_REQUEST_TIMEOUT / 2
+        self.assertTrue(openstack.is_budget_spent(conn))
+        conn['deadline'] = time.monotonic() - 1
+        self.assertTrue(openstack.is_budget_spent(conn))
+
 
 if __name__ == '__main__':
     unittest.main()
