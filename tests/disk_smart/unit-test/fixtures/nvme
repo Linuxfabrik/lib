@@ -1,0 +1,13 @@
+Model Number: Example NVMe
+Critical Warning:                   0x0c
+Temperature:                        37 Celsius
+Available Spare:                    9%
+Available Spare Threshold:          10%
+Percentage Used:                    101%
+Unsafe Shutdowns:                   1'005
+Media and Data Integrity Errors:    71
+Error Information Log Entries:      71
+Warning  Comp. Temperature Time:    0
+Critical Comp. Temperature Time:    2
+Temperature Sensor 1:               37 Celsius
+Temperature Sensor 2:               61 Celsius

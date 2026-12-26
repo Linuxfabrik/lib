@@ -1,0 +1,20 @@
+{
+    "smartctl": {"exit_status": 80},
+    "model_name": "Example HDD",
+    "rotation_rate": 7200,
+    "smart_status": {"passed": true},
+    "ata_smart_attributes": {"table": [
+        {"id": 5, "name": "Reallocated_Sector_Ct", "raw": {"value": 7}, "when_failed": "now"},
+        {"id": 1, "name": "Raw_Read_Error_Rate", "raw": {"value": 20123}},
+        {"id": 197, "name": "Current_Pending_Sector", "raw": {"value": 1}},
+        {"id": 254, "name": "Unknown", "raw": {"value": 0}, "when_failed": "past"}
+    ]},
+    "ata_device_statistics": {"pages": [{"table": [
+        {"name": "Number of Mechanical Start Failures", "value": 3},
+        {"name": "Power-on Hours", "value": 802}
+    ]}]},
+    "ata_smart_error_log": {"extended": {"count": 2}},
+    "ata_smart_self_test_log": {"standard": {"table": [
+        {"status": {"string": "Completed: read failure", "passed": false}}
+    ]}}
+}

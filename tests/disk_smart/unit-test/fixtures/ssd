@@ -1,0 +1,12 @@
+Device Model: Example SSD
+Rotation Rate: Solid State Device
+SMART overall-health self-assessment test result: PASSED
+  5 Retired_Block_Count  PO--CK 100 100 000 - 1
+171 Program_Fail_Count   PO--CK 100 100 000 - 4
+181 Non4k_Aligned_Access PO--CK 100 100 000 - 9
+194 Temperature_Celsius  -O---- 100 100 000 - 30 (Min/Max 10/44)
+202 Percent_Lifetime_Used -O---- 100 100 000 - 90
+No Errors Logged
+# 1  Short offline       Completed without error       00%     33577         -
+0x01  0x010  4           33577  ---  Power-on Hours
+0x04  0x008  4               2  ---  Number of Reported Uncorrectable Errors

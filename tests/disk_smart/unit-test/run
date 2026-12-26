@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Test SMART parsing and cross-check collection without access to any disk."""
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, '..')
+
+import lib.disk_smart as smart
+from lib.globals import STATE_CRIT, STATE_OK, STATE_WARN
+
+ATA = Path('fixtures/ata').read_text()
+SSD = Path('fixtures/ssd').read_text()
+SCAN = '/dev/sda -d sat # /dev/sda [SAT], ATA device'
+
+
+class TestParse(unittest.TestCase):
+    def test_firmware_thresholds_for_vendor_specific_attributes(self):
+        rows = [
+            {
+                'id': number,
+                'name': 'Vendor_Counter',
+                'raw': {'value': 987654},
+                'value': 10 if number % 2 else 11,
+                'worst': 10,
+                'thresh': 10,
+            }
+            for number in range(1, 255)
+        ]
+        success, data = smart.parse(
+            json.dumps({'ata_smart_attributes': {'table': rows}})
+        )
+        self.assertTrue(success)
+        self.assertEqual(
+            [row[2] for row in data['attributes']], [STATE_CRIT, STATE_WARN] * 127
+        )
+
+    def test_lifetime_is_normalized_not_raw(self):
+        success, data = smart.parse(
+            'Rotation Rate: Solid State Device\n'
+            '233 Media_Wearout_Indicator -O--CK 009 009 000 - 99\n'
+            '251 Vendor_Counter PO--CK 012 009 010 - 123\n'
+            '252 Vendor_Counter PO--CK 001 001 --- - 123\n'
+            '253 Vendor_Counter PO--CK 001 001 255 - 123'
+        )
+        self.assertTrue(success)
+        self.assertEqual(data['percentage_used'], 91)
+        self.assertEqual(
+            [a[2] for a in data['attributes']],
+            [STATE_OK, STATE_WARN, STATE_OK, STATE_OK],
+        )
+
+    def test_vendor_id_reuse_is_not_wear(self):
+        for row in (
+            '233 SandForce_Internal -O--CK 001 001 000 - 99',
+            '233 Media_Wearout_Indicator -O--CK --- --- --- - 1',
+            '233 Media_Wearout_Indicator -O--CK 255 255 000 - 1',
+        ):
+            success, data = smart.parse(row)
+            self.assertTrue(success)
+            self.assertNotIn('percentage_used', data)
+
+    def test_ata_bitmask_and_vendor_thresholds(self):
+        success, data = smart.parse(ATA, status=128)
+        self.assertTrue(success)
+        self.assertEqual(data['status'], 208)
+        self.assertTrue(data['passed'])
+        self.assertEqual(data['errors'], 2)
+        self.assertEqual(data['tests'], [('Completed: read failure', False)])
+        self.assertEqual(data['mechanical_start_failures'], 3)
+        self.assertEqual(data['power_on_hours'], 802)
+        self.assertEqual(
+            [row[2] for row in data['attributes']],
+            [STATE_CRIT, STATE_OK, STATE_WARN, STATE_WARN],
+        )
+
+    def test_ssd_aliases_and_unknown_vendor_meaning(self):
+        success, data = smart.parse(SSD)
+        self.assertTrue(success)
+        self.assertIn('retired blocks', data['attributes'][0][0])
+        self.assertEqual(data['attributes'][1][2], STATE_WARN)
+        self.assertEqual(data['attributes'][2][2], STATE_OK)
+        self.assertEqual(data['temperature'], 30)
+        self.assertEqual(data['percentage_used'], 90)
+        self.assertEqual(data['power_on_hours'], 33577)
+        self.assertEqual(data['uncorrectable_errors'], 2)
+        self.assertEqual(data['errors'], 0)
+        self.assertEqual(data['tests'], [('Completed without error', None)])
+
+    def test_nvme_text(self):
+        success, data = smart.parse(Path('fixtures/nvme').read_text())
+        self.assertTrue(success)
+        self.assertEqual(data['critical_warning'], 12)
+        self.assertEqual(data['available_spare'], 9)
+        self.assertEqual(data['available_spare_threshold'], 10)
+        self.assertEqual(data['percentage_used'], 101)
+        self.assertEqual(data['unsafe_shutdowns'], 1005)
+        self.assertEqual(data['media_errors'], 71)
+        self.assertEqual(data['warning_temp_time'], 0)
+        self.assertEqual(data['critical_comp_time'], 2)
+        self.assertEqual(data['sensor_2'], 61)
+
+    def test_scsi(self):
+        success, data = smart.parse(
+            'Product: Example\nSMART Health Status: OK\nCurrent Drive Temperature: 30 C\n'
+            'read: 0 0 0 0 0 1.00 3\nNo Self-tests have been logged'
+        )
+        self.assertTrue(success)
+        self.assertEqual(data['read_errors'], 3)
+        self.assertEqual(data['tests'], [])
+        self.assertEqual(data['model'], 'Example')
+
+    def test_partial_read_keeps_health_and_diagnostics(self):
+        success, data = smart.parse('SMART Health Status: FAILED', 'Command failed', 12)
+        self.assertTrue(success)
+        self.assertFalse(data['passed'])
+        self.assertIn('Command failed', data['partial'])
+
+    def test_unusable_output(self):
+        for output in (
+            None,
+            '',
+            '{',
+            '{}',
+            '{"smart_status":null}',
+            '{"smart_status":{"passed":"yes"}}',
+            'Model Number: Example',
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(smart.parse(output)[0])
+
+    def test_fatal_exit_diagnostic(self):
+        success, message = smart.parse(ATA, 'Permission denied', 2)
+        self.assertFalse(success)
+        self.assertIn('Permission denied', message)
+        self.assertLess(len(message), 1200)
+
+    def test_json_error_message_precedes_large_payload(self):
+        output = (
+            '{"padding":"' + 'x' * 1500 + '","smartctl":{"exit_status":2,'
+            '"messages":[{"string":"Device not accessible"}]}}'
+        )
+        success, message = smart.parse(output)
+        self.assertFalse(success)
+        self.assertIn('Device not accessible', message)
+
+    def test_nvme_test_log_text(self):
+        success, data = smart.parse(' 0   Short   Completed without error   42   -')
+        self.assertTrue(success)
+        self.assertEqual(data['tests'], [('Completed without error', None)])
+
+
+class TestCollect(unittest.TestCase):
+    def setUp(self):
+        for target in ('shell.shell_exec', 'cache.get', 'cache.set', 'time.now'):
+            mock = patch('lib.disk_smart.' + target)
+            setattr(self, target.split('.')[-1], mock.start())
+            self.addCleanup(mock.stop)
+        self.now.return_value = 100
+        self.get.return_value = False
+
+    def test_cache_shared_and_expires(self):
+        records = {}
+
+        def save(key, value, expire):
+            records[key] = (value, expire)
+            return True
+
+        def lookup(key):
+            value, expire = records.get(key, (False, 0))
+            return value if expire >= self.now() else False
+
+        self.get.side_effect = lookup
+        self.set.side_effect = save
+        self.shell_exec.side_effect = [
+            (True, (SCAN, '', 0)),
+            (True, (ATA, '', 80)),
+            (True, (SCAN, '', 0)),
+            (True, (SSD, '', 0)),
+        ]
+        first = smart.collect(8)
+        self.now.return_value += 28800
+        self.assertEqual(smart.collect(8), first)
+        self.assertEqual(self.shell_exec.call_count, 2)
+        self.now.return_value += 1
+        self.assertNotEqual(smart.collect(8), first)
+        self.assertEqual(self.shell_exec.call_count, 4)
+
+    def test_retry_without_json_only_on_unsupported_option(self):
+        self.shell_exec.side_effect = [
+            (True, (SCAN, '', 0)),
+            (True, ('', "unrecognized option '--json'", 1)),
+            (True, (SSD, '', 0)),
+        ]
+        _, drives = smart.collect(8)
+        self.assertEqual(drives['/dev/sda -d sat'][1]['medium'], 'ssd')
+        self.assertEqual(
+            [call.args[0] for call in self.shell_exec.call_args_list],
+            [
+                ['smartctl', '--scan-open'],
+                ['smartctl', '--xall', '--json', '--device=sat', '/dev/sda'],
+                ['smartctl', '--xall', '--device=sat', '/dev/sda'],
+            ],
+        )
+        self.assertLessEqual(self.shell_exec.call_args.kwargs['timeout'], 8)
+
+    def test_raid_disks_share_path_but_not_key(self):
+        scan = '/dev/bus/0 -d megaraid,0\n/dev/bus/0 -d megaraid,1'
+        self.shell_exec.side_effect = [
+            (True, (scan, '', 0)),
+            (True, (ATA, '', 80)),
+            (True, (SSD, '', 0)),
+        ]
+        _, drives = smart.collect(8)
+        self.assertEqual(len(drives), 2)
+        self.assertEqual(len({call.args[0] for call in self.set.call_args_list}), 3)
+
+    def test_failed_drive_does_not_hide_next_one(self):
+        scan = '/dev/sda\n/dev/sdb'
+        self.shell_exec.side_effect = [
+            (True, (scan, '', 0)),
+            (True, ('', 'Permission denied', 2)),
+            (True, (SSD, '', 0)),
+        ]
+        _, drives = smart.collect(8)
+        self.assertFalse(drives['/dev/sda'][0])
+        self.assertTrue(drives['/dev/sdb'][0])
+        self.set.assert_called_once()
+        self.assertIn('/dev/sdb', self.set.call_args.args[0])
+
+    def test_scan_rejects_unexpected_arguments(self):
+        scan = (
+            '# /dev/sda -d sat # Permission denied\n/dev/sdb --extra\n/dev/../etc/test'
+        )
+        self.shell_exec.return_value = True, (scan, '', 0)
+        _, drives = smart.collect(8)
+        self.assertEqual(len(drives), 3)
+        self.assertFalse(any(item[0] for item in drives.values()))
+        self.shell_exec.assert_called_once()
+        self.set.assert_not_called()
+
+    def test_timeout_does_not_populate_cache(self):
+        self.shell_exec.return_value = False, 'Timeout after 8 seconds.'
+        self.assertEqual(smart.collect(8), (False, 'Timeout after 8 seconds.'))
+        self.set.assert_not_called()
+
+    def test_bad_snapshot_is_refreshed(self):
+        self.get.side_effect = [SCAN, 'not valid JSON']
+        self.shell_exec.return_value = True, (SSD, '', 0)
+        _, drives = smart.collect(8)
+        self.assertEqual(drives['/dev/sda -d sat'][1]['temperature'], 30)
+        self.shell_exec.assert_called_once()
+        self.set.assert_called_once()
+
+    def test_failed_cache_write_does_not_hide_data(self):
+        self.get.side_effect = [SCAN, False]
+        self.set.return_value = False
+        self.shell_exec.return_value = True, (ATA, '', 80)
+        _, drives = smart.collect(8)
+        data = drives['/dev/sda -d sat'][1]
+        self.assertEqual(data['errors'], 2)
+        self.assertIn('cache', data['partial'])
+
+    def test_invalid_timeout(self):
+        for value in (-1, 0, 3601, '8', None):
+            self.assertFalse(smart.collect(value)[0])
+        self.shell_exec.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()
