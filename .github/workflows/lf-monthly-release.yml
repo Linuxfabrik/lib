@@ -1,0 +1,280 @@
+name: 'Linuxfabrik: Monthly Release'
+
+# Prepares the release of the library on the last day of every month, without
+# anybody starting it. Whether to release what somebody wrote stays a decision
+# of a human, the rest is done here:
+#
+# 1. `gate` lets the schedule through on the last day of the month only.
+# 2. `tests` and `preflight` are what the release checklist asked for by hand:
+#    the fast tests on every supported Python, a test output free of stray
+#    lines, and a green last run of the weekly container tests.
+# 3. `prepare` refreshes the bundled data, lets `tools/prepare-release` derive
+#    the version from `## [Unreleased]` of CHANGELOG.md, and opens a pull
+#    request with the result. It waits for a human, who reads the changelog and
+#    its highlights and merges it. Only a release that holds nothing but
+#    refreshed bundled data arrives on another branch, which `auto-merge.yml`
+#    merges once the required checks pass.
+# 4. `publish` runs when that pull request is merged and creates the GitHub
+#    release, which starts `release.yml` (TestPyPI, PyPI, the Monitoring
+#    Plugins) and `docs.yml`.
+#
+# Nothing is released if `## [Unreleased]` has no entries and the bundled data
+# is the one of the last release.
+#
+# A manual run does the same on any day, for a release that cannot wait.
+
+on:
+  schedule:
+    # cron cannot say "the last day of the month", so this starts on every day
+    # that can be one and `gate` sorts out the rest. Early in the morning (UTC),
+    # after the nightly unit tests, so the release is there by office hours.
+    - cron: '17 5 28-31 * *'
+  workflow_dispatch: {}
+  pull_request:
+    types:
+      - 'closed'
+    branches:
+      - 'main'
+
+permissions:
+  contents: 'read'
+
+jobs:
+  gate:
+    name: 'Last day of the month?'
+    if: "github.event_name != 'pull_request'"
+    runs-on: 'ubuntu-24.04'
+    outputs:
+      release: '${{ steps.day.outputs.release }}'
+    steps:
+      - name: 'Decide whether to release today'
+        id: 'day'
+        env:
+          EVENT_NAME: '${{ github.event_name }}'
+        run: |
+          if [ "$EVENT_NAME" = 'workflow_dispatch' ] || [ "$(date --utc --date=tomorrow +%d)" = '01' ]; then
+            echo 'release=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'release=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::Not the last day of the month, nothing to do.'
+          fi
+
+  tests:
+    name: 'Unit tests'
+    needs: 'gate'
+    if: "needs.gate.outputs.release == 'true'"
+    uses: './.github/workflows/lf-unit-tests.yml'
+
+  preflight:
+    name: 'Clean test output, green container tests'
+    needs: 'gate'
+    if: "needs.gate.outputs.release == 'true'"
+    runs-on: 'ubuntu-24.04'
+    permissions:
+      actions: 'read'
+      contents: 'read'
+    steps:
+      - name: 'Harden the runner (Audit all outbound calls)'
+        uses: 'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c' # v2.24.1
+        with:
+          egress-policy: 'audit'
+
+      - name: 'Checkout repository'
+        uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # v7.0.1
+
+      - name: 'Set up Python'
+        uses: 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0' # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: 'Install the library dependencies'
+        run: 'pip install --require-hashes --requirement lockfiles/py312/requirements.txt'
+
+      # `0 failed` is not enough: a test can pass and still print a traceback,
+      # an error message or a `ResourceWarning`, which points at a leak in the
+      # test or in the library. The output holds nothing but the progress of the
+      # runner, so every other line fails the release.
+      - name: 'Run the fast tests and refuse stray output'
+        run: |
+          if ! tools/run-unit-tests --no-container > "$RUNNER_TEMP/unit-tests.log" 2>&1; then
+            cat "$RUNNER_TEMP/unit-tests.log"
+            exit 1
+          fi
+          if grep --invert-match --extended-regexp \
+              '^\[[0-9]+/[0-9]+\] |^[.sx]*$|^-+$|^Ran [0-9]+ tests? in |^OK( \(skipped=[0-9]+\))?$|^$|passed, 0 failed|^=== Testing ' \
+              "$RUNNER_TEMP/unit-tests.log"; then
+            echo '::error::The unit tests pass, but print the lines above. Fix that before the release.'
+            exit 1
+          fi
+
+      # The container tests take hours, so they are not run here. They share
+      # `lf-unit-tests.yml` with the nightly fast tests, where the `Container
+      # tests` job is skipped: the last run in which it was not is the one that
+      # counts.
+      - name: 'Require a green last run of the container tests'
+        env:
+          GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
+        run: |
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/lf-unit-tests.yml/runs?branch=main&status=completed&per_page=40" \
+            --jq '.workflow_runs[].id')
+          for run in $runs; do
+            conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs" \
+              --jq '.jobs[] | select(.name == "Container tests") | .conclusion')
+            if [ -z "$conclusion" ] || [ "$conclusion" = 'skipped' ]; then
+              continue
+            fi
+            if [ "$conclusion" = 'success' ]; then
+              echo "The container tests passed in run $run."
+              exit 0
+            fi
+            echo "::error::The last container tests ended with '$conclusion', see $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run. Fix them, then start this workflow by hand."
+            exit 1
+          done
+          echo '::error::Found no run of the container tests among the last 40 runs of lf-unit-tests.yml.'
+          exit 1
+
+  prepare:
+    name: 'Open the release pull request'
+    needs:
+      - 'preflight'
+      - 'tests'
+    # Pinned rather than ubuntu-latest: setup-python has no Python 3.9 for
+    # Ubuntu 26.04, which ubuntu-latest points to since 2026-11-17.
+    runs-on: 'ubuntu-24.04'
+    steps:
+      - name: 'Harden the runner (Audit all outbound calls)'
+        uses: 'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c' # v2.24.1
+        with:
+          egress-policy: 'audit'
+
+      # A pull request opened with `GITHUB_TOKEN` never triggers workflows, so
+      # the required checks would never report and it would stay blocked.
+      - name: 'Generate app token'
+        id: 'app-token'
+        uses: 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e' # v3.5.0
+        with:
+          client-id: '${{ vars.LF_AUTOMATION_CLIENT_ID }}'
+          private-key: '${{ secrets.LF_AUTOMATION_APP_PRIVATE_KEY }}'
+
+      # With the whole history and its tags: `tools/prepare-release` compares
+      # the bundled data with the tag of the last release.
+      - name: 'Checkout repository'
+        uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # v7.0.1
+        with:
+          fetch-depth: 0
+          token: '${{ steps.app-token.outputs.token }}'
+
+      # The same refresh as in `update-endoflifedate.yml`, so the release ships
+      # the data of today instead of the data of last Tuesday.
+      - name: 'Set up Python'
+        uses: 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0' # v7.1.0
+        with:
+          python-version: '3.9'
+
+      - name: 'Install the library dependencies'
+        run: 'pip install --require-hashes --requirement lockfiles/py39/requirements.txt'
+
+      - name: 'Refresh endoflifedate.py'
+        working-directory: 'tools'
+        run: './update-endoflifedate --file=../endoflifedate.py'
+
+      - name: 'Refresh rhelappstreams.py'
+        working-directory: 'tools'
+        run: './update-rhel-appstreams --file=../rhelappstreams.py'
+
+      - name: 'Set the version and the changelog heading'
+        id: 'plan'
+        # named explicitly for its `pipefail`: without it, `tee` would hide a
+        # failure of the tool and the job would go on without a version
+        shell: 'bash'
+        run: |
+          tools/prepare-release | tee --append "$GITHUB_OUTPUT"
+
+      - name: 'Nothing to release'
+        if: "steps.plan.outputs.bump == 'none'"
+        run: |
+          echo "::notice::No changelog entries and no new bundled data since v${PREVIOUS_VERSION}, so there is no release this month."
+        env:
+          PREVIOUS_VERSION: '${{ steps.plan.outputs.previous_version }}'
+
+      - name: 'Create Pull Request'
+        if: "steps.plan.outputs.bump != 'none'"
+        uses: 'peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03' # v8.1.4
+        with:
+          token: '${{ steps.app-token.outputs.token }}'
+          add-paths: |
+            CHANGELOG.md
+            endoflifedate.py
+            pyproject.toml
+            rhelappstreams.py
+          commit-message: 'chore: release v${{ steps.plan.outputs.version }}'
+          title: 'chore: release v${{ steps.plan.outputs.version }}'
+          body: >-
+            Monthly release, following
+            v${{ steps.plan.outputs.previous_version }}: version, changelog
+            heading and refreshed bundled data.
+            ${{ steps.plan.outputs.bump == 'data'
+            && 'It holds nothing but refreshed data, so it is merged automatically once the required checks pass.'
+            || format('It is a {0} release that waits for you: read the changelog of the release and its highlights, push what needs fixing to this branch, then merge.', steps.plan.outputs.bump) }}
+            The merge creates the GitHub release, which publishes to PyPI.
+          # `auto-merge.yml` merges `chore/release-data` only
+          branch: "${{ steps.plan.outputs.bump == 'data' && 'chore/release-data' || 'chore/release' }}"
+
+  publish:
+    name: 'Create the GitHub release'
+    # Only for the pull request the `prepare` job opened: by the automation
+    # app, from a branch of this repository, and merged rather than closed.
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.merged
+      && github.event.pull_request.user.login == 'linuxfabrik-automation[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event.pull_request.head.ref == 'chore/release'
+          || github.event.pull_request.head.ref == 'chore/release-data')
+    runs-on: 'ubuntu-24.04'
+    steps:
+      - name: 'Harden the runner (Audit all outbound calls)'
+        uses: 'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c' # v2.24.1
+        with:
+          egress-policy: 'audit'
+
+      # A release created with `GITHUB_TOKEN` starts no workflow, so neither
+      # `release.yml` nor `docs.yml` would run.
+      - name: 'Generate app token'
+        id: 'app-token'
+        uses: 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e' # v3.5.0
+        with:
+          client-id: '${{ vars.LF_AUTOMATION_CLIENT_ID }}'
+          private-key: '${{ secrets.LF_AUTOMATION_APP_PRIVATE_KEY }}'
+
+      - name: 'Checkout the merge commit'
+        uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # v7.0.1
+        with:
+          persist-credentials: false
+          ref: '${{ github.event.pull_request.merge_commit_sha }}'
+
+      # The version is read from what was merged, not from the title of the
+      # pull request, so the tag always names what `release.yml` builds.
+      - name: 'Read the version'
+        run: |
+          VERSION=$(sed --quiet 's/^version = "\([0-9]\+\.[0-9]\+\.[0-9]\+\)"$/\1/p' pyproject.toml)
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::pyproject.toml does not name exactly one release version: '$VERSION'"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: 'Create the release v${{ env.VERSION }}'
+        env:
+          GH_TOKEN: '${{ steps.app-token.outputs.token }}'
+          MERGE_COMMIT: '${{ github.event.pull_request.merge_commit_sha }}'
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" > /dev/null 2>&1; then
+            echo "::error::The tag v$VERSION exists already."
+            exit 1
+          fi
+          gh release create "v$VERSION" \
+              --notes "Release Notes/CHANGELOG at $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/main/CHANGELOG.md" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$MERGE_COMMIT" \
+              --title "v$VERSION"

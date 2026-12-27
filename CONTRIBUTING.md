@@ -283,6 +283,17 @@ The `Linuxfabrik: Unit Tests` workflow runs the tests every night on `main`, not
 
 The monitoring-plugins repository runs the same workflow for its plugins, against `main` of this library.
 
+#### Releases
+
+The `Linuxfabrik: Monthly Release` workflow prepares a release of the library on the last day of every month, and a maintainer decides by merging its pull request. Nobody tags by hand; what a release contains is what `## [Unreleased]` in `CHANGELOG.md` holds on that day, so keep it current with every change.
+
+* The version follows the sections that have entries: `### Breaking Changes` gives a major release, `### Added` a minor one, anything else a patch release. Without entries there is still a patch release if the bundled data (`endoflifedate.py`, `rhelappstreams.py`) changed since the last one, and no release otherwise.
+* Before anything is changed, the fast tests have to pass on every supported Python, their output has to be free of stray lines, and the last run of the container tests has to be green.
+* `tools/prepare-release` then sets the version in `pyproject.toml` and the heading, date and link in `CHANGELOG.md`. The result arrives as a pull request `chore: release vX.Y.Z`. Read the changelog of the release and its highlights there, push what needs fixing to its branch, and merge it. Only a release that holds nothing but refreshed bundled data is merged automatically.
+* The merge creates the GitHub release, which publishes to TestPyPI and PyPI, rebuilds the API documentation and has the Monitoring Plugins open a pull request that pins the version.
+
+For a release that cannot wait, a security fix for example, start the workflow by hand: `gh workflow run lf-monthly-release.yml`. A release that is not wanted yet is skipped by closing its pull request; the entries stay in `## [Unreleased]` for the next one. A post release (`X.Y.Z.post1`) is the one thing the workflow does not do.
+
 
 ### Commit Scopes
 

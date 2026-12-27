@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8; py-indent-offset: 4 -*-
+#
+# Author:  Linuxfabrik GmbH, Zurich, Switzerland
+# Contact: info (at) linuxfabrik (dot) ch
+#          https://www.linuxfabrik.ch/
+# License: The Unlicense, see LICENSE file.
+
+# https://github.com/Linuxfabrik/lib/blob/main/CONTRIBUTING.md
+
+"""Turn `## [Unreleased]` of CHANGELOG.md into the next release.
+
+Derives the version from what the unreleased section holds, writes it to
+`pyproject.toml`, and gives the section its version heading, its date and its
+link in the footer. The `Linuxfabrik: Monthly Release` workflow calls it and
+opens a pull request with the result.
+
+The version follows the sections that have entries:
+
+* `### Breaking Changes`: major
+* `### Added`: minor
+* anything else: patch
+
+A section without entries still gives a patch release if the bundled data
+(`endoflifedate.py`, `rhelappstreams.py`) differs from the last release, with an
+entry that says so. That one is reported as `data`: nobody wrote a line of it,
+so the workflow merges it without a review. Otherwise there is nothing to
+release and no file changes.
+
+Prints `bump`, `previous_version` and `version` as `key=value` lines, the format
+of `$GITHUB_OUTPUT`. `bump` is `major`, `minor`, `patch`, `data` or `none`.
+
+Usage:
+    tools/prepare-release              # edit CHANGELOG.md and pyproject.toml
+    tools/prepare-release --dry-run    # only print what would be released
+"""
+
+# Maintainer tool: runs git of this repository with a fixed argv, no shell.
+import argparse
+import datetime
+import re
+import subprocess  # nosec B404
+import sys
+
+import _common
+
+__author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
+__version__ = '2026122701'
+
+
+# The files a release ships that change without a changelog entry, because the
+# weekly refresh maintains them, and what an entry says about each.
+DATA_FILES = {
+    'endoflifedate.py': 'refreshed end-of-life data from endoflife.date',
+    'rhelappstreams.py': 'refreshed life cycles of the RHEL Application Streams',
+}
+
+# The sections CONTRIBUTING.md allows. An unknown heading aborts the run: it is
+# a typo more likely than a section that may be ignored when deriving the bump.
+KNOWN_SECTIONS = frozenset(
+    {'Added', 'Breaking Changes', 'Changed', 'Fixed', 'Removed', 'Security'}
+)
+
+# What stands in for the highlights until somebody writes them.
+PLACEHOLDER = 'tbd'
+
+REPO_URL = 'https://github.com/Linuxfabrik/lib'
+
+UNRELEASED_HEADING = '## [Unreleased]'
+
+VERSION_LINE = re.compile(r'^version = "(\d+)\.(\d+)\.(\d+)"$', re.MULTILINE)
+
+
+class ReleaseError(Exception):
+    """The files are not in a state a release can be derived from."""
+
+
+def bump_version(previous, bump):
+    """
+    Return the version that follows `previous`.
+
+    Parameters
+    ----------
+    previous : tuple of int
+        Major, minor and patch of the last release.
+    bump : str
+        `'major'`, `'minor'`, `'patch'` or `'data'`, which is a patch release
+        as well.
+
+    Returns
+    -------
+    str
+        The next version, for example `'8.3.1'`.
+    """
+    major, minor, patch = previous
+    if bump == 'major':
+        return f'{major + 1}.0.0'
+    if bump == 'minor':
+        return f'{major}.{minor + 1}.0'
+    return f'{major}.{minor}.{patch + 1}'
+
+
+def changed_data_files(previous_version):
+    """
+    Return the bundled data files that differ from the last release.
+
+    Compares the working tree with the tag of the last release, so a refresh
+    that is not committed yet counts as well.
+
+    Parameters
+    ----------
+    previous_version : str
+        The last release, for example `'8.3.0'`.
+
+    Returns
+    -------
+    list of str
+        The file names, sorted.
+
+    Raises
+    ------
+    ReleaseError
+        If git fails, for example because the tag is missing in a shallow clone.
+    """
+    cmd = [
+        'git',
+        'diff',
+        '--name-only',
+        f'v{previous_version}',
+        '--',
+        *sorted(DATA_FILES),
+    ]
+    result = subprocess.run(  # nosec B603
+        cmd,
+        capture_output=True,
+        check=False,
+        cwd=_common.REPO_ROOT,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise ReleaseError(
+            f'`{" ".join(cmd)}` failed: {result.stderr.strip() or "no output"}'
+        )
+    return sorted(result.stdout.split())
+
+
+def plan(changelog, pyproject, today, data_files):
+    """
+    Work out the next release and the content of both files after it.
+
+    Parameters
+    ----------
+    changelog : str
+        The content of CHANGELOG.md.
+    pyproject : str
+        The content of pyproject.toml.
+    today : str
+        The release date as `YYYY-MM-DD`.
+    data_files : list of str
+        The bundled data files that differ from the last release. Only read
+        if the unreleased section has no entries.
+
+    Returns
+    -------
+    tuple (str, str, str, str, str)
+        The bump (`'major'`, `'minor'`, `'patch'`, `'data'` or `'none'`), the
+        previous version, the next version, and the new content of CHANGELOG.md
+        and pyproject.toml. `'data'` is a patch release that holds nothing but
+        refreshed bundled data. With `'none'` the next version is empty and
+        both contents are returned unchanged.
+
+    Raises
+    ------
+    ReleaseError
+        If the version in pyproject.toml is not a plain `X.Y.Z`, or if
+        CHANGELOG.md lacks the unreleased section, has an unknown section in
+        it, or does not link it to the version pyproject.toml names.
+    """
+    versions = VERSION_LINE.findall(pyproject)
+    if len(versions) != 1:
+        raise ReleaseError(
+            'pyproject.toml needs exactly one `version = "X.Y.Z"` line, found '
+            f'{len(versions)}. A post release (`X.Y.Z.post1`) is made by hand.'
+        )
+    previous = '.'.join(versions[0])
+
+    old_link = f'[Unreleased]: {REPO_URL}/compare/v{previous}...HEAD'
+    if changelog.count(f'\n{old_link}\n') != 1:
+        raise ReleaseError(
+            f'CHANGELOG.md does not have the line `{old_link}` exactly once, so '
+            'its last release is not the one pyproject.toml names.'
+        )
+
+    if changelog.count(f'\n{UNRELEASED_HEADING}\n') != 1:
+        raise ReleaseError(
+            f'CHANGELOG.md does not have `{UNRELEASED_HEADING}` exactly once.'
+        )
+    head, rest = changelog.split(f'\n{UNRELEASED_HEADING}\n', 1)
+    # the unreleased section ends where the previous release starts
+    body, separator, tail = rest.partition('\n## [')
+
+    sections_with_entries = set()
+    section = None
+    for line in body.splitlines():
+        if line.startswith('### '):
+            section = line[4:].strip()
+            if section not in KNOWN_SECTIONS:
+                raise ReleaseError(
+                    f'CHANGELOG.md has the unknown section `{line}` under '
+                    f'`{UNRELEASED_HEADING}`.'
+                )
+        elif line.startswith('* ') and section:
+            sections_with_entries.add(section)
+
+    # the placeholder is not a highlight, so it does not move into the release
+    lines = [line for line in body.splitlines() if line.strip() != PLACEHOLDER]
+    body = '\n'.join(lines).strip('\n')
+
+    if 'Breaking Changes' in sections_with_entries:
+        bump = 'major'
+    elif 'Added' in sections_with_entries:
+        bump = 'minor'
+    elif sections_with_entries:
+        bump = 'patch'
+    elif data_files:
+        bump = 'data'
+        entries = '\n'.join(
+            f'* {name}: {DATA_FILES[name]}' for name in sorted(data_files)
+        )
+        body = f'### Changed\n\n{entries}'
+    else:
+        return 'none', previous, '', changelog, pyproject
+
+    version = bump_version(tuple(int(part) for part in versions[0]), bump)
+
+    new_link = (
+        f'[Unreleased]: {REPO_URL}/compare/v{version}...HEAD\n'
+        f'[v{version}]: {REPO_URL}/compare/v{previous}...v{version}'
+    )
+    new_changelog = (
+        f'{head}\n{UNRELEASED_HEADING}\n\n{PLACEHOLDER}\n\n\n'
+        f'## [v{version}] - {today}\n\n{body}\n\n{separator}{tail}'
+    ).replace(f'\n{old_link}\n', f'\n{new_link}\n')
+    new_pyproject = VERSION_LINE.sub(f'version = "{version}"', pyproject)
+
+    return bump, previous, version, new_changelog, new_pyproject
+
+
+def parse_args():
+    """Parse command line arguments using argparse."""
+    parser = argparse.ArgumentParser(
+        description='Turn the unreleased section of CHANGELOG.md into the next release.'
+    )
+
+    parser.add_argument(
+        '-V',
+        '--version',
+        action='version',
+        version=f'%(prog)s: v{__version__} by {__author__}',
+    )
+
+    parser.add_argument(
+        '--dry-run',
+        action='store_true',
+        dest='DRY_RUN',
+        help='Print what would be released without changing a file.',
+    )
+
+    return parser.parse_args()
+
+
+def main():
+    """Read both files, plan the release, write them back and print the result."""
+    args = parse_args()
+
+    changelog_file = _common.REPO_ROOT / 'CHANGELOG.md'
+    pyproject_file = _common.REPO_ROOT / 'pyproject.toml'
+    # `newline=''` keeps the line endings as they are, on Windows too
+    with open(changelog_file, encoding='utf-8', newline='') as file:
+        changelog = file.read()
+    with open(pyproject_file, encoding='utf-8', newline='') as file:
+        pyproject = file.read()
+
+    try:
+        # A first pass without the data files reads the previous version, which
+        # the comparison with the last release needs.
+        _, previous, _, _, _ = plan(changelog, pyproject, '', [])
+        bump, previous, version, changelog, pyproject = plan(
+            changelog,
+            pyproject,
+            # UTC, the time zone of the workflow schedule
+            datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d'),
+            changed_data_files(previous),
+        )
+    except ReleaseError as error:
+        _common.die(f'prepare-release: {error}')
+
+    if bump != 'none' and not args.DRY_RUN:
+        with open(changelog_file, 'w', encoding='utf-8', newline='') as file:
+            file.write(changelog)
+        with open(pyproject_file, 'w', encoding='utf-8', newline='') as file:
+            file.write(pyproject)
+
+    print(f'bump={bump}')
+    print(f'previous_version={previous}')
+    print(f'version={version}')
+
+
+if __name__ == '__main__':
+    sys.exit(main())
