@@ -20,6 +20,14 @@ on:
         description: 'Also run the container tests (takes long)'
         type: 'boolean'
         default: false
+  # The monthly release runs the fast tests before it prepares anything. The
+  # input exists because the `container` job below reads it.
+  workflow_call:
+    inputs:
+      container-tests:
+        description: 'Also run the container tests (takes long)'
+        type: 'boolean'
+        default: false
 
 permissions:
   contents: 'read'

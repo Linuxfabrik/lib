@@ -104,3 +104,33 @@ jobs:
         env:
           GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
           PR_URL: '${{ github.event.pull_request.html_url }}'
+
+  # A monthly release that holds nothing but refreshed bundled data: the
+  # pull request of `lf-monthly-release.yml` then carries the data, the version
+  # bump and a generated changelog entry, and the tests passed before it was
+  # opened. A release with entries somebody wrote arrives on `chore/release`
+  # instead and is left for a human to read and merge.
+  #
+  # Merged with the Linuxfabrik automation app instead of GITHUB_TOKEN: what
+  # GITHUB_TOKEN does starts no workflow, so the merge would never reach the
+  # `publish` job there, which creates the GitHub release.
+  release-data:
+    runs-on: 'ubuntu-latest'
+    if: >-
+      github.actor == 'linuxfabrik-automation[bot]'
+      && github.head_ref == 'chore/release-data'
+    permissions: {}
+    steps:
+
+      - name: 'Generate app token'
+        id: 'app-token'
+        uses: 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e' # v3.5.0
+        with:
+          client-id: '${{ vars.LF_AUTOMATION_CLIENT_ID }}'
+          private-key: '${{ secrets.LF_AUTOMATION_APP_PRIVATE_KEY }}'
+
+      - run: |
+          gh pr merge --auto --squash "$PR_URL" || gh pr merge --squash "$PR_URL"
+        env:
+          GH_TOKEN: '${{ steps.app-token.outputs.token }}'
+          PR_URL: '${{ github.event.pull_request.html_url }}'

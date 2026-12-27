@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8; py-indent-offset: 4 -*-
+#
+# Author:  Linuxfabrik GmbH, Zurich, Switzerland
+# Contact: info (at) linuxfabrik (dot) ch
+#          https://www.linuxfabrik.ch/
+# License: The Unlicense, see LICENSE file.
+
+# https://github.com/Linuxfabrik/lib/blob/main/CONTRIBUTING.md
+
+"""Unit tests for tools/prepare-release (version bump and changelog rewrite)."""
+
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import unittest
+
+# The tool has no `.py` suffix and imports `_common` from its own directory.
+TOOLS_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), '..', 'lib', 'tools'
+)
+sys.path.insert(0, TOOLS_DIR)
+loader = importlib.machinery.SourceFileLoader(
+    'prepare_release', os.path.join(TOOLS_DIR, 'prepare-release')
+)
+spec = importlib.util.spec_from_loader('prepare_release', loader)
+prepare_release = importlib.util.module_from_spec(spec)
+loader.exec_module(prepare_release)
+
+URL = 'https://github.com/Linuxfabrik/lib'
+
+PYPROJECT = '[project]\nname = "linuxfabrik-lib"\nversion = "8.3.0"\n'
+
+FOOTER = (
+    f'[Unreleased]: {URL}/compare/v8.3.0...HEAD\n'
+    f'[v8.3.0]: {URL}/compare/v8.2.0...v8.3.0\n'
+)
+
+
+def changelog(unreleased):
+    """Return a changelog whose unreleased section holds `unreleased`."""
+    return (
+        '# Changelog\n\n\n'
+        f'## [Unreleased]\n\n{unreleased}\n\n\n'
+        '## [v8.3.0] - 2026-10-27\n\n'
+        '### Fixed\n\n* base.py: `oao()`\n\n\n'
+        f'{FOOTER}'
+    )
+
+
+def plan(unreleased, data_files=(), pyproject=PYPROJECT):
+    return prepare_release.plan(
+        changelog(unreleased), pyproject, '2026-12-31', list(data_files)
+    )
+
+
+class TestBumpVersion(unittest.TestCase):
+    def test_each_kind(self):
+        self.assertEqual(prepare_release.bump_version((8, 3, 1), 'major'), '9.0.0')
+        self.assertEqual(prepare_release.bump_version((8, 3, 1), 'minor'), '8.4.0')
+        self.assertEqual(prepare_release.bump_version((8, 3, 1), 'patch'), '8.3.2')
+        self.assertEqual(prepare_release.bump_version((8, 3, 1), 'data'), '8.3.2')
+
+    def test_multi_digit_parts(self):
+        self.assertEqual(prepare_release.bump_version((9, 9, 9), 'patch'), '9.9.10')
+        self.assertEqual(prepare_release.bump_version((9, 99, 9), 'minor'), '9.100.0')
+
+
+class TestPlanBump(unittest.TestCase):
+    def test_fixed_only_is_patch(self):
+        bump, previous, version, _, _ = plan('### Fixed\n\n* url.py: `fetch()`')
+        self.assertEqual((bump, previous, version), ('patch', '8.3.0', '8.3.1'))
+
+    def test_changed_removed_security_are_patch(self):
+        for section in ('Changed', 'Removed', 'Security'):
+            with self.subTest(section=section):
+                bump, _, version, _, _ = plan(f'### {section}\n\n* url.py: x')
+                self.assertEqual((bump, version), ('patch', '8.3.1'))
+
+    def test_added_is_minor(self):
+        bump, _, version, _, _ = plan(
+            '### Added\n\n* url.py: `x()`\n\n### Fixed\n\n* url.py: `fetch()`'
+        )
+        self.assertEqual((bump, version), ('minor', '8.4.0'))
+
+    def test_breaking_changes_is_major(self):
+        bump, _, version, _, _ = plan(
+            '### Breaking Changes\n\n* url.py: gone\n\n### Added\n\n* url.py: `x()`'
+        )
+        self.assertEqual((bump, version), ('major', '9.0.0'))
+
+    def test_section_without_entries_does_not_count(self):
+        bump, _, version, _, _ = plan(
+            '### Breaking Changes\n\n### Fixed\n\n* url.py: `fetch()`'
+        )
+        self.assertEqual((bump, version), ('patch', '8.3.1'))
+
+    def test_entry_before_any_section_does_not_count(self):
+        bump, _, _, _, _ = plan('* stray entry')
+        self.assertEqual(bump, 'none')
+
+
+class TestPlanNothingToRelease(unittest.TestCase):
+    def test_placeholder_only(self):
+        source = changelog('tbd')
+        result = prepare_release.plan(source, PYPROJECT, '2026-12-31', [])
+        self.assertEqual(result, ('none', '8.3.0', '', source, PYPROJECT))
+
+    def test_highlights_without_entries(self):
+        bump, _, version, _, _ = plan('**Highlights:** Nothing yet.')
+        self.assertEqual((bump, version), ('none', ''))
+
+
+class TestPlanDataOnly(unittest.TestCase):
+    def test_one_data_file(self):
+        bump, _, version, new_changelog, _ = plan('tbd', ['endoflifedate.py'])
+        self.assertEqual((bump, version), ('data', '8.3.1'))
+        self.assertIn(
+            '## [v8.3.1] - 2026-12-31\n\n'
+            '### Changed\n\n'
+            '* endoflifedate.py: refreshed end-of-life data from endoflife.date\n\n\n'
+            '## [v8.3.0] - 2026-10-27\n',
+            new_changelog,
+        )
+
+    def test_both_data_files_sorted(self):
+        _, _, _, new_changelog, _ = plan(
+            'tbd', ['rhelappstreams.py', 'endoflifedate.py']
+        )
+        self.assertLess(
+            new_changelog.index('* endoflifedate.py: '),
+            new_changelog.index('* rhelappstreams.py: '),
+        )
+
+    def test_entries_win_over_data_files(self):
+        bump, _, _, new_changelog, _ = plan(
+            '### Added\n\n* url.py: `x()`', ['endoflifedate.py']
+        )
+        self.assertEqual(bump, 'minor')
+        self.assertNotIn('refreshed', new_changelog)
+
+    def test_a_written_entry_is_never_a_data_release(self):
+        # `data` is what gets merged without a review
+        for section in ('Changed', 'Fixed', 'Removed', 'Security'):
+            with self.subTest(section=section):
+                bump, _, _, _, _ = plan(
+                    f'### {section}\n\n* url.py: x', ['endoflifedate.py']
+                )
+                self.assertEqual(bump, 'patch')
+
+
+class TestPlanRewrite(unittest.TestCase):
+    def test_changelog(self):
+        _, _, _, new_changelog, _ = plan(
+            '**Highlights:** Faster.\n\n### Fixed\n\n* url.py: `fetch()`'
+        )
+        self.assertEqual(
+            new_changelog,
+            '# Changelog\n\n\n'
+            '## [Unreleased]\n\ntbd\n\n\n'
+            '## [v8.3.1] - 2026-12-31\n\n'
+            '**Highlights:** Faster.\n\n### Fixed\n\n* url.py: `fetch()`\n\n\n'
+            '## [v8.3.0] - 2026-10-27\n\n'
+            '### Fixed\n\n* base.py: `oao()`\n\n\n'
+            f'[Unreleased]: {URL}/compare/v8.3.1...HEAD\n'
+            f'[v8.3.1]: {URL}/compare/v8.3.0...v8.3.1\n'
+            f'[v8.3.0]: {URL}/compare/v8.2.0...v8.3.0\n',
+        )
+
+    def test_placeholder_does_not_move_into_the_release(self):
+        _, _, _, new_changelog, _ = plan('tbd\n\n### Fixed\n\n* url.py: `fetch()`')
+        self.assertIn(
+            '## [Unreleased]\n\ntbd\n\n\n## [v8.3.1] - 2026-12-31\n\n### Fixed\n',
+            new_changelog,
+        )
+        self.assertEqual(new_changelog.count('tbd'), 1)
+
+    def test_pyproject(self):
+        _, _, _, _, new_pyproject = plan('### Fixed\n\n* url.py: `fetch()`')
+        self.assertEqual(
+            new_pyproject, '[project]\nname = "linuxfabrik-lib"\nversion = "8.3.1"\n'
+        )
+
+    def test_planning_twice_releases_twice(self):
+        _, _, _, new_changelog, new_pyproject = plan('### Fixed\n\n* url.py: x')
+        bump, previous, version, _, _ = prepare_release.plan(
+            new_changelog, new_pyproject, '2027-01-31', ['endoflifedate.py']
+        )
+        self.assertEqual((bump, previous, version), ('data', '8.3.1', '8.3.2'))
+
+
+class TestPlanRefuses(unittest.TestCase):
+    def test_post_release_version(self):
+        with self.assertRaisesRegex(prepare_release.ReleaseError, 'found 0'):
+            plan('tbd', pyproject='[project]\nversion = "8.3.0.post1"\n')
+
+    def test_two_version_lines(self):
+        with self.assertRaisesRegex(prepare_release.ReleaseError, 'found 2'):
+            plan('tbd', pyproject=PYPROJECT + 'version = "1.0.0"\n')
+
+    def test_changelog_links_another_release(self):
+        with self.assertRaisesRegex(prepare_release.ReleaseError, 'v8.2.0...HEAD'):
+            plan('tbd', pyproject=PYPROJECT.replace('8.3.0', '8.2.0'))
+
+    def test_missing_unreleased_section(self):
+        source = changelog('tbd').replace('## [Unreleased]', '## [Next]')
+        with self.assertRaisesRegex(prepare_release.ReleaseError, 'exactly once'):
+            prepare_release.plan(source, PYPROJECT, '2026-12-31', [])
+
+    def test_unknown_section(self):
+        with self.assertRaisesRegex(prepare_release.ReleaseError, '### Fixes'):
+            plan('### Fixes\n\n* url.py: `fetch()`')
+
+
+if __name__ == '__main__':
+    unittest.main()
