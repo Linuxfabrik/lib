@@ -36,6 +36,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 * shell.py: `shell_exec()` asks a command that runs into its timeout to end (SIGTERM) and kills it only if it is still running 2 seconds later
 
 
+### Fixed
+
+* psutil.py: `get_process_accounts()` finds the processes of a systemd unit that runs in a mount namespace of its own (`PrivateTmp=`, `ProtectSystem=`)
+
+
 ## [v8.3.0] - 2026-10-27
 
 **Highlights:** Privileged file reads are checked on the handle that was actually opened, and `run_occ()` no longer lets an account without access to a Nextcloud installation choose what `occ` runs. Error messages no longer leak credentials, `url.fetch()` and `net.fetch()` end servers that keep dripping data, and `check_eol()` covers Ubuntu. Consumers start 9 to 17 ms faster per run. New modules: `lynis.py` and `restic.py`.

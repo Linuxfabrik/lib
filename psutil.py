@@ -11,13 +11,12 @@
 """Wrapper library for functions from psutil."""
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026082601'
+__version__ = '2026122801'
 
 import os
 import sys
 from collections import namedtuple
 
-from . import user
 from .globals import STATE_UNKNOWN
 
 try:
@@ -97,11 +96,14 @@ def get_process_accounts(names):
     than which one its configuration names: a process that never dropped its privileges
     still shows the account it kept.
 
-    The listing is confined to this process's own mount namespace. A program running in
-    a container appears in the host's process list too, under a user id mapped into the
-    host's range, and counting that as an account of the host's own installation reports
-    a stray user that does not exist there. Two processes in the same mount namespace see
-    the same filesystem, which is what makes them part of the same installation.
+    The listing is confined to this process's own PID namespace. A program running in a
+    container appears in the host's process list too, under a user id of its image, and
+    counting that as an account of the host's own installation reports a stray user that
+    does not exist there. A container brings its own PID namespace, while a service
+    systemd merely sandboxes (`PrivateTmp=`, `ProtectSystem=`) gets a mount namespace of
+    its own and stays in the PID namespace of the host. Not told apart: a container
+    started with the PID namespace of the host is counted, a unit with `PrivatePIDs=`
+    is left out.
 
     Parameters
     ----------
@@ -124,14 +126,21 @@ def get_process_accounts(names):
     ['root', 'apache', 'apache']
     """
     names = tuple(names)
-    namespace = user.own_mount_namespace()
+    # Verified on Rocky 9 (systemd 252, podman 5): the stock nginx.service with
+    # `PrivateTmp=true` differs from its caller in the mount namespace only, a rootful
+    # container in the mount and the PID namespace, and neither in the user namespace.
+    try:
+        namespace = os.readlink('/proc/self/ns/pid')
+    except OSError:
+        # not Linux: the kernel publishes none, so every process counts
+        namespace = None
     accounts = []
     for proc in psutil.process_iter(['name', 'pid', 'username']):
         try:
             if proc.info['name'] not in names:
                 continue
             if namespace is not None:
-                own = os.readlink('/proc/{}/ns/mnt'.format(proc.info['pid']))
+                own = os.readlink('/proc/{}/ns/pid'.format(proc.info['pid']))
                 if own != namespace:
                     continue
             accounts.append(proc.info['username'])

@@ -214,20 +214,19 @@ class TestGetProcessAccounts(unittest.TestCase):
 
     def _run(self, names, procs=None, namespace=None, links=None):
         links = links or {}
+
+        def readlink(path):
+            if namespace is None:
+                raise OSError
+            return links.get(path, namespace)
+
         with (
             mock.patch.object(
                 lib_psutil.psutil,
                 'process_iter',
                 return_value=self._procs() if procs is None else list(procs),
             ),
-            mock.patch.object(
-                lib_psutil.user, 'own_mount_namespace', return_value=namespace
-            ),
-            mock.patch.object(
-                lib_psutil.os,
-                'readlink',
-                side_effect=lambda path: links.get(path, namespace),
-            ),
+            mock.patch.object(lib_psutil.os, 'readlink', side_effect=readlink),
         ):
             return lib_psutil.get_process_accounts(names)
 
@@ -252,13 +251,27 @@ class TestGetProcessAccounts(unittest.TestCase):
         # The names are consumed more than once, so an iterator has to survive.
         self.assertEqual(self._run(n for n in ('httpd',)), ['root', 'apache', 'apache'])
 
-    def test_a_foreign_mount_namespace_is_left_out(self):
+    def test_a_foreign_pid_namespace_is_left_out(self):
         # The same program in a container shows up in the host's process list
-        # under a mapped user id, which is not an account of this installation.
-        links = {'/proc/11/ns/mnt': 'mnt:[4026532999]'}
+        # under a user id of its image, which is not an account of this
+        # installation.
+        links = {'/proc/11/ns/pid': 'pid:[4026532595]'}
         self.assertEqual(
-            self._run(('httpd',), namespace='mnt:[4026531841]', links=links),
+            self._run(('httpd',), namespace='pid:[4026531836]', links=links),
             ['root', 'apache'],
+        )
+
+    def test_a_foreign_mount_namespace_is_counted(self):
+        # A unit with `PrivateTmp=true` has a mount namespace of its own and is
+        # still the installation of this host.
+        links = {
+            '/proc/10/ns/mnt': 'mnt:[4026532531]',
+            '/proc/11/ns/mnt': 'mnt:[4026532531]',
+            '/proc/12/ns/mnt': 'mnt:[4026532531]',
+        }
+        self.assertEqual(
+            self._run(('httpd',), namespace='pid:[4026531836]', links=links),
+            ['root', 'apache', 'apache'],
         )
 
     def test_without_a_namespace_nothing_is_filtered(self):
