@@ -26,7 +26,7 @@ deduplicates where it says so.
 """
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026121901'
+__version__ = '2026122801'
 
 import collections
 import datetime
@@ -1991,6 +1991,73 @@ def sort_by_time(lines, parse_line=None):
         key=lambda item: (item[0], item[1] or datetime.datetime.min, item[2])
     )
     return [line for _, _, _, line in decorated]
+
+
+def started_before(pid_file, line_groups, parse_line=None, margin=0):
+    """
+    Tell whether a service started before the window a set of logs covers.
+
+    A log that holds lines of other programs but not one of the service a consumer looks for
+    is either the wrong log, or the right one of a service that had nothing to say. A service
+    that logs every start settles which: one that started before the first line read has
+    nothing to show in this window, and one that started within it would have left its start
+    there.
+
+    The start is the time the PID file was last written. That holds for a service that writes
+    the file once, when it starts; it does not for one that touches it while it runs.
+
+    Whoever can write the file or replace a directory above it decides what this returns, so
+    the file counts only where nobody but root and the account this runs as can do either
+    (`disk.resolve_trusted_path()`). A file in `/tmp`, or one of another account, is treated
+    like a missing one, and so is every file on a platform where ownership cannot be checked.
+
+    Parameters
+    ----------
+    pid_file : str
+        The PID file of the service.
+    line_groups : iterable of iterable of str
+        One iterable of lines per log, as for
+        `covered_window()`.
+    parse_line : callable, optional
+        Handed to `timestamp()` for a format it cannot
+        read on its own.
+    margin : int | float, optional
+        Seconds the service may have started after the first
+        line read and still count as started before it, for a service that logs its start a
+        moment before it writes the file, into a log stamped to the second. Defaults to 0.
+
+    Returns
+    -------
+    tuple
+          - tuple[0] (**datetime.datetime | None**): When the service started, in local time,
+            or None where there is no such file, or none to rely on.
+          - tuple[1] (**bool | None**): True if it started before the window, False if within
+            it, None where either the start or the start of the window is unknown.
+
+    Examples
+    --------
+    >>> started_before('/path/does/not/exist', [['Aug 28 11:15:53 h x[1]: a']])
+    (None, None)
+    """
+    if isinstance(margin, bool) or not isinstance(margin, (int, float)):
+        return None, None
+    owners = [os.geteuid()] if hasattr(os, 'geteuid') else None
+    success, resolved = disk.resolve_trusted_path(pid_file, owners=owners)
+    if not success:
+        return None, None
+    try:
+        status = os.stat(resolved)
+    except OSError:
+        return None, None
+    if not stat.S_ISREG(status.st_mode):
+        return None, None
+    started = datetime.datetime.fromtimestamp(status.st_mtime)
+    window_from, _ = covered_window(line_groups, parse_line)
+    if window_from is None:
+        return started, None
+    # Compared as moments rather than as they are: a log written with a UTC offset
+    # is read as an aware time, one without as a local one.
+    return started, started.timestamp() - margin < window_from.timestamp()
 
 
 def strip_syslog_prefix(line):

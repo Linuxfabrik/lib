@@ -2415,6 +2415,154 @@ class TestSortByTime(unittest.TestCase):
         self.assertTrue(lib.logsource.sort_by_time(lines)[-1].endswith('aware'))
 
 
+@unittest.skipUnless(hasattr(os, 'geteuid'), 'no POSIX owners here')
+class TestStartedBefore(unittest.TestCase):
+    """Telling a service that had nothing to say from a log it does not write to."""
+
+    def setUp(self):
+        # The default temp directory does not qualify: /tmp is writable by everyone,
+        # so a PID file there is one anybody could have written.
+        home = os.path.expanduser('~')
+        if not lib.disk.resolve_trusted_path(home, owners=[os.geteuid()])[0]:
+            self.skipTest('no directory on this host is trusted for the test user')
+        self.scratch_dir = tempfile.mkdtemp(prefix='.lftest-logsource-', dir=home)
+        self.addCleanup(shutil.rmtree, self.scratch_dir, True)
+        self.pid_file = os.path.join(self.scratch_dir, 'service.pid')
+        # The window starts an hour ago, written the way a syslog daemon of the
+        # Debian family does, so the year is not guessed.
+        self.window_from = time.time() - 3600
+        first = datetime.datetime.fromtimestamp(self.window_from)
+        self.groups = [
+            [
+                f'{first:%Y-%m-%dT%H:%M:%S.%f} host other[1]: first',
+                f'{first + datetime.timedelta(minutes=30):%Y-%m-%dT%H:%M:%S.%f}'
+                ' host other[1]: last',
+            ]
+        ]
+
+    def _write_pid_file(self, seconds_before_window, path=None):
+        path = path or self.pid_file
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write('1119\n')
+        started = self.window_from - seconds_before_window
+        os.utime(path, (started, started))
+        return started
+
+    def test_a_start_before_the_window(self):
+        started = self._write_pid_file(86400)
+        moment, before = lib.logsource.started_before(self.pid_file, self.groups)
+        self.assertTrue(before)
+        self.assertAlmostEqual(moment.timestamp(), started, places=3)
+
+    def test_a_start_within_the_window(self):
+        self._write_pid_file(-600)
+        _, before = lib.logsource.started_before(self.pid_file, self.groups)
+        self.assertFalse(before)
+        self.assertIsNotNone(before)
+
+    def test_the_margin_covers_a_start_just_after_the_first_line(self):
+        self._write_pid_file(-2)
+        _, before = lib.logsource.started_before(self.pid_file, self.groups)
+        self.assertFalse(before)
+        _, before = lib.logsource.started_before(self.pid_file, self.groups, margin=5)
+        self.assertTrue(before)
+
+    def test_no_pid_file(self):
+        self.assertEqual(
+            lib.logsource.started_before(self.pid_file, self.groups), (None, None)
+        )
+
+    def test_a_link_nobody_else_can_change_is_followed(self):
+        # `/var/run` is such a link on every current distribution.
+        target = os.path.join(self.scratch_dir, 'elsewhere.pid')
+        self._write_pid_file(86400, target)
+        os.symlink(target, self.pid_file)
+        _, before = lib.logsource.started_before(self.pid_file, self.groups)
+        self.assertTrue(before)
+
+    def test_a_file_below_a_directory_others_can_write_to(self):
+        # Whoever can replace the file decides when the service "started".
+        shared = tempfile.mkdtemp(prefix='logsource-started-')
+        self.addCleanup(shutil.rmtree, shared, True)
+        os.chmod(shared, 0o777)  # nosec B103 - the unsafe mode is what is tested
+        path = os.path.join(shared, 'service.pid')
+        self._write_pid_file(86400, path)
+        self.assertEqual(lib.logsource.started_before(path, self.groups), (None, None))
+
+    def test_a_file_others_can_write_to(self):
+        self._write_pid_file(86400)
+        os.chmod(self.pid_file, 0o666)  # nosec B103 - the unsafe mode is what is tested
+        self.assertEqual(
+            lib.logsource.started_before(self.pid_file, self.groups), (None, None)
+        )
+
+    def test_what_is_not_a_path_or_a_margin(self):
+        self._write_pid_file(86400)
+        for pid_file in (None, '', 42, b'service.pid', ['service.pid']):
+            self.assertEqual(
+                lib.logsource.started_before(pid_file, self.groups), (None, None)
+            )
+        for margin in (None, '5', True, [5]):
+            self.assertEqual(
+                lib.logsource.started_before(self.pid_file, self.groups, margin=margin),
+                (None, None),
+            )
+
+    def test_no_logs_at_all(self):
+        self._write_pid_file(86400)
+        moment, before = lib.logsource.started_before(self.pid_file, [])
+        self.assertIsNotNone(moment)
+        self.assertIsNone(before)
+
+    def test_a_negative_margin_asks_for_a_start_that_much_earlier(self):
+        self._write_pid_file(2)
+        _, before = lib.logsource.started_before(self.pid_file, self.groups)
+        self.assertTrue(before)
+        _, before = lib.logsource.started_before(self.pid_file, self.groups, margin=-5)
+        self.assertFalse(before)
+
+    def test_a_format_only_the_caller_can_read(self):
+        self._write_pid_file(86400)
+        first = datetime.datetime.fromtimestamp(self.window_from)
+
+        def parse_line(line):
+            return first if line.startswith('custom') else None
+
+        _, before = lib.logsource.started_before(
+            self.pid_file, [['custom format, no time in it']]
+        )
+        self.assertIsNone(before)
+        _, before = lib.logsource.started_before(
+            self.pid_file, [['custom format, no time in it']], parse_line=parse_line
+        )
+        self.assertTrue(before)
+
+    def test_a_directory_is_not_a_pid_file(self):
+        os.mkdir(self.pid_file)
+        self.assertEqual(
+            lib.logsource.started_before(self.pid_file, self.groups), (None, None)
+        )
+
+    def test_a_window_without_a_time(self):
+        self._write_pid_file(86400)
+        moment, before = lib.logsource.started_before(
+            self.pid_file, [['no time at all'], []]
+        )
+        self.assertIsNotNone(moment)
+        self.assertIsNone(before)
+
+    def test_a_window_written_with_an_offset(self):
+        # An aware first line and a local start are still two moments to compare.
+        self._write_pid_file(86400)
+        first = datetime.datetime.fromtimestamp(self.window_from, datetime.timezone.utc)
+        groups = [[f'{first:%Y-%m-%dT%H:%M:%S}+00:00 host other[1]: first']]
+        _, before = lib.logsource.started_before(self.pid_file, groups)
+        self.assertTrue(before)
+        self._write_pid_file(-600)
+        _, before = lib.logsource.started_before(self.pid_file, groups)
+        self.assertFalse(before)
+
+
 class TestSyslogPrefix(unittest.TestCase):
     """Telling an application's own line from the transport around it."""
 
