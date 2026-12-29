@@ -11,7 +11,7 @@
 """This library collects some Nextcloud related functions."""
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026102701'
+__version__ = '2026122901'
 
 import json
 import os
@@ -273,7 +273,8 @@ def run_occ(path, cmd, _format='json', timeout=None):
     cmd : str
         The `occ` subcommand and arguments to execute (e.g., `"status"`, `"user:list --output=json"`).
     _format : str, optional
-        Use `"json"` to parse `stdout` as JSON and return a Python object, or any other value
+        Use `"json"` to parse `stdout` as JSON and return a Python object, `"raw"` to get
+        `stdout`, `stderr` and the return code of `occ` as they are, or any other value
         (e.g., `"text"`) to return the raw string output. Defaults to `"json"`.
     timeout : int | float | None, optional
         Seconds to wait for `occ` before killing it. `None` (the default) waits indefinitely,
@@ -283,7 +284,8 @@ def run_occ(path, cmd, _format='json', timeout=None):
     -------
     tuple[bool, Any]
         - On success: `(True, result)` where `result` is a Python object if `_format == "json"`,
-          otherwise a trimmed `str` of `stdout`.
+          the tuple `(stdout, stderr, rc)` if `_format == "raw"`, otherwise a trimmed `str` of
+          `stdout`.
         - On failure: `(False, error)` where `error` is a message describing the failed
           precondition, the failure reported by `shell.shell_exec()` (interpreter not found,
           timeout), the captured output of a non-zero exit, or the JSON decode error.
@@ -303,6 +305,10 @@ def run_occ(path, cmd, _format='json', timeout=None):
     - To find the app and data directories, the configuration is evaluated by PHP as
       the owner of `config/config.php`, after it has been checked; `occ` includes the
       same files as the same account.
+    - With `_format="raw"`, a non-zero return code of `occ` is no failure. That is for
+      commands whose return code is an answer, such as a self-test of an app that ends with
+      1 and its findings on `stdout`. Failed preconditions and the failures of
+      `shell.shell_exec()` are still reported as `(False, error)`.
     - `_format` only selects how the output is parsed. It does not add `--output=json` to the
       command; the caller has to do that. Not every `occ` command accepts that option, and the
       only valid values are `plain`, `json` and `json_pretty`. Some commands, `config:list`
@@ -363,6 +369,10 @@ def run_occ(path, cmd, _format='json', timeout=None):
         return False, result
 
     stdout, stderr, rc = result
+
+    # the caller judges the outcome, return code included
+    if str(_format).lower() == 'raw':
+        return True, (stdout, stderr, rc)
 
     # Prefer the return code to decide success/failure, not stderr presence
     if rc != 0:

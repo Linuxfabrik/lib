@@ -25,7 +25,7 @@ We assert the full command-building contract (PHP lookup, owner lookup path,
 the exact `['sudo', '--user', '#<uid>', <php>, <occ>, '--no-warnings', *<cmd>]`
 argument list, the dropped sudo prefix when the process already runs as the
 owner, and the `cwd` / `timeout` handover) and the full response-handling
-contract: JSON parsing (incl. case-insensitive `_format`), raw-text mode,
+contract: JSON parsing (incl. case-insensitive `_format`), raw-text mode, raw mode,
 the missing-PHP and unknown-owner errors, both failure shapes `shell_exec`
 can return, the return-code path with its stderr-then-stdout fallback, and
 malformed / empty JSON handling.
@@ -909,6 +909,50 @@ class TestTextResponse(_Base):
         )
         self.assertTrue(ok)
         self.assertEqual(text, 'ok')
+
+
+# -----------------------------------------------------------------------------
+# Raw response handling (_format='raw')
+# -----------------------------------------------------------------------------
+
+
+class TestRawResponse(_Base):
+    """`_format='raw'` hands stdout, stderr and the return code over as they are."""
+
+    def test_returns_the_triple(self):
+        ok, result = self.run_occ(
+            NC_PATH, 'status', _format='raw', shell_ret=(True, (' out \n', 'err', 0))
+        )
+        self.assertTrue(ok)
+        self.assertEqual(result, (' out \n', 'err', 0))
+
+    def test_non_zero_return_code_is_no_failure(self):
+        ok, result = self.run_occ(
+            NC_PATH,
+            'notify_push:self-test',
+            _format='raw',
+            shell_ret=(True, ('finding\n', '', 2)),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(result, ('finding\n', '', 2))
+
+    def test_format_is_case_insensitive(self):
+        ok, result = self.run_occ(
+            NC_PATH, 'status', _format='RAW', shell_ret=(True, ('out', '', 1))
+        )
+        self.assertTrue(ok)
+        self.assertEqual(result, ('out', '', 1))
+
+    def test_shell_exec_failure_still_fails(self):
+        ok, result = self.run_occ(
+            NC_PATH, 'status', _format='raw', shell_ret=(False, 'Timeout after 8s.')
+        )
+        self.assertFalse(ok)
+        self.assertEqual(result, 'Timeout after 8s.')
+
+    def test_missing_php_still_fails(self):
+        ok, _result = self.run_occ(NC_PATH, 'status', _format='raw', which=None)
+        self.assertFalse(ok)
 
 
 # -----------------------------------------------------------------------------
