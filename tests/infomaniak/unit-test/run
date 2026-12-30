@@ -64,6 +64,19 @@ EVENTS_SUCCESS = {
     ],
 }
 
+
+def events_page(page, pages, ids):
+    """Build one page of an `/2/events` answer, in the shape the API pages it."""
+    return {
+        'result': 'success',
+        'data': [{'id': event_id} for event_id in ids],
+        'total': 5,
+        'pages': pages,
+        'items_per_page': 100,
+        'page': page,
+    }
+
+
 # Infomaniak's documented error envelope.
 EVENTS_ERROR = {
     'result': 'error',
@@ -217,7 +230,7 @@ class TestGetEvents(InfomaniakTestCase):
         infomaniak.get_events('TOK')
         self.assertEqual(
             m.call_args.args[0],
-            'https://api.infomaniak.com/2/events?locale=en',
+            'https://api.infomaniak.com/2/events?locale=en&per_page=100&page=1',
         )
 
     def test_sends_bearer_header(self):
@@ -266,7 +279,8 @@ class TestGetEvents(InfomaniakTestCase):
         self.assertFalse(success)
         self.assertEqual(
             result,
-            'There was no result from https://api.infomaniak.com/2/events?locale=en.',
+            'There was no result from '
+            'https://api.infomaniak.com/2/events?locale=en&per_page=100&page=1.',
         )
 
     def test_api_error_with_description(self):
@@ -291,6 +305,93 @@ class TestGetEvents(InfomaniakTestCase):
         m = self.patch_fetch(ok(EVENTS_SUCCESS))
         infomaniak.get_events('TOK')
         self.assertEqual(m.call_count, 1)
+
+    def test_single_page_is_fetched_once(self):
+        m = self.patch_fetch(ok(events_page(1, 1, [1, 2])))
+        success, result = infomaniak.get_events('TOK')
+        self.assertTrue(success)
+        self.assertEqual(m.call_count, 1)
+        self.assertEqual([event['id'] for event in result['data']], [1, 2])
+
+    def test_all_pages_are_merged_in_order(self):
+        m = self.patch_fetch(
+            side_effect=[
+                ok(events_page(1, 3, [1, 2])),
+                ok(events_page(2, 3, [3, 4])),
+                ok(events_page(3, 3, [5])),
+            ]
+        )
+        success, result = infomaniak.get_events('TOK', timeout=42)
+        self.assertTrue(success)
+        self.assertEqual([event['id'] for event in result['data']], [1, 2, 3, 4, 5])
+        self.assertEqual(
+            [call.args[0] for call in m.call_args_list],
+            [
+                f'https://api.infomaniak.com/2/events?locale=en&per_page=100&page={page}'
+                for page in (1, 2, 3)
+            ],
+        )
+        # every page is fetched with the caller's transport settings
+        for call in m.call_args_list:
+            self.assertEqual(call.kwargs['timeout'], 42)
+            self.assertEqual(call.kwargs['header'], {'Authorization': 'Bearer TOK'})
+
+    def test_failure_on_a_later_page_fails_the_call(self):
+        # half a list would hide an open event just as the first page alone did
+        self.patch_fetch(
+            side_effect=[
+                ok(events_page(1, 2, [1])),
+                fail('HTTP 429 Too Many Requests'),
+            ]
+        )
+        success, result = infomaniak.get_events('TOK')
+        self.assertFalse(success)
+        self.assertEqual(result, 'HTTP 429 Too Many Requests')
+
+    def test_api_error_on_a_later_page_fails_the_call(self):
+        self.patch_fetch(side_effect=[ok(events_page(1, 2, [1])), ok(EVENTS_ERROR)])
+        success, result = infomaniak.get_events('TOK')
+        self.assertFalse(success)
+        self.assertEqual(result, 'The token is invalid or has expired')
+
+    def test_more_pages_than_are_read_fails_the_call(self):
+        # neither an endless loop nor a list that is silently cut off
+        m = self.patch_fetch(
+            side_effect=lambda *args, **kwargs: ok(events_page(1, 9999, [1]))
+        )
+        success, result = infomaniak.get_events('TOK')
+        self.assertFalse(success)
+        self.assertEqual(m.call_count, infomaniak.EVENTS_MAX_PAGES)
+        self.assertEqual(
+            result,
+            'The API reports 9999 pages of events, more than the 10 that are read.',
+        )
+
+    def test_exactly_the_readable_number_of_pages_succeeds(self):
+        last = infomaniak.EVENTS_MAX_PAGES
+        m = self.patch_fetch(
+            side_effect=[ok(events_page(page, last, [page])) for page in range(1, 11)]
+        )
+        success, result = infomaniak.get_events('TOK')
+        self.assertTrue(success)
+        self.assertEqual(m.call_count, last)
+        self.assertEqual(len(result['data']), last)
+
+    def test_data_that_is_no_list_on_a_later_page_fails_the_call(self):
+        broken = events_page(2, 2, [])
+        broken['data'] = {'id': 2}
+        self.patch_fetch(side_effect=[ok(events_page(1, 2, [1])), ok(broken)])
+        success, result = infomaniak.get_events('TOK')
+        self.assertFalse(success)
+        self.assertIn('"data" is not a list', result)
+
+    def test_unusable_page_count_is_one_page(self):
+        for pages in (None, 'many'):
+            m = self.patch_fetch(ok(events_page(1, pages, [1])))
+            success, result = infomaniak.get_events('TOK')
+            self.assertTrue(success)
+            self.assertEqual(m.call_count, 1)
+            self.assertEqual(len(result['data']), 1)
 
 
 # -----------------------------------------------------------------------------

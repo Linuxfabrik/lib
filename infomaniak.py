@@ -11,7 +11,7 @@
 """Provides functions using the Infomanik REST-API."""
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026121801'
+__version__ = '2026123001'
 
 import contextlib
 import hashlib
@@ -28,13 +28,20 @@ except ImportError:
 BASE_URL = 'https://api.infomaniak.com'
 CACHE_FILENAME = 'linuxfabrik-monitoring-plugins-infomaniak.db'
 
+# Verified against the live API on 2026-12-30: without `per_page`, `/2/events` answers
+# with `items_per_page: 5`; with `per_page=100` it returned all 49 events on one page.
+# `page` follows Infomaniak's general pagination scheme and was not needed that day.
+EVENTS_PER_PAGE = 100
+# upper bound for the requests of one call; an answer with more pages is an error
+EVENTS_MAX_PAGES = 10
+
 
 def get_events(token, insecure=False, no_proxy=False, proxy=None, timeout=8):
     """
     Get all Infomaniak Events.
 
-    This function queries the Infomaniak API to retrieve all available events. Requires an
-    OAuth Bearer token for authentication.
+    This function queries the Infomaniak API to retrieve all available events, following
+    the pages of the answer. Requires an OAuth Bearer token for authentication.
 
     Parameters
     ----------
@@ -48,17 +55,22 @@ def get_events(token, insecure=False, no_proxy=False, proxy=None, timeout=8):
         Proxy to reach the target through, overriding the one the environment names.
         Defaults to `None`, which leaves the choice to the environment.
     timeout : int, optional
-        Timeout for the request in seconds. Default is 8.
+        Timeout for each request in seconds. Default is 8.
 
     Returns
     -------
     tuple (bool, dict or str)
-        - If successful, returns `(True, events dictionary)`.
-        - If failed, returns `(False, error message)`.
+        - If successful, returns `(True, events dictionary)`: the answer to the first
+          page, with the events of all pages in `data`.
+        - If failed, returns `(False, error message)`. A request for any page that
+          fails, and an answer with more pages than are read, fail the whole call.
 
     Notes
     -----
     - API documentation: https://developer.infomaniak.com/docs/api/get/2/events
+    - The API answers in pages of 5 events unless told otherwise, newest first. An
+      event that is still open drops off the first page as soon as five newer ones
+      exist, so all pages are read.
 
     Examples
     --------
@@ -66,23 +78,48 @@ def get_events(token, insecure=False, no_proxy=False, proxy=None, timeout=8):
     >>> if success:
     ...     print(events)
     """
-    uri = f'{BASE_URL}/2/events?locale=en'
-    headers = {'Authorization': f'Bearer {token}'}
-    success, events = url.fetch_json(
-        uri,
-        header=headers,
-        insecure=insecure,
-        no_proxy=no_proxy,
-        proxy=proxy,
-        timeout=timeout,
-    )
+    fetch_kwargs = {
+        'header': {'Authorization': f'Bearer {token}'},
+        'insecure': insecure,
+        'no_proxy': no_proxy,
+        'proxy': proxy,
+        'timeout': timeout,
+    }
+    events = None
+    page = 1
+    while True:
+        uri = f'{BASE_URL}/2/events?locale=en&per_page={EVENTS_PER_PAGE}&page={page}'
+        success, result = url.fetch_json(uri, **fetch_kwargs)
+        if not success:
+            return success, result
+        if not result:
+            return False, f'There was no result from {uri}.'
+        if result.get('result') != 'success':
+            return False, result.get('error', {}).get('description', 'Unknown error')
 
-    if not success:
-        return success, events
-    if not events:
-        return False, f'There was no result from {uri}.'
-    if events.get('result') != 'success':
-        return False, events.get('error', {}).get('description', 'Unknown error')
+        if events is None:
+            events = result
+        else:
+            if not isinstance(events.get('data'), list) or not isinstance(
+                result.get('data'), list
+            ):
+                return False, f'Unexpected answer from {uri}: "data" is not a list.'
+            events['data'] = events['data'] + result['data']
+
+        try:
+            pages = int(result.get('pages', 1))
+        except (TypeError, ValueError):
+            pages = 1
+        if page >= pages:
+            break
+        if page >= EVENTS_MAX_PAGES:
+            # a list cut off here would hide events without anybody noticing
+            return (
+                False,
+                f'The API reports {pages} pages of events,'
+                f' more than the {EVENTS_MAX_PAGES} that are read.',
+            )
+        page += 1
 
     return True, events
 

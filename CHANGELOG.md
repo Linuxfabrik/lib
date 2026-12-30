@@ -39,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+* infomaniak.py: `get_events()` returns the events of all pages instead of the five newest
 * psutil.py: `get_process_accounts()` finds the processes of a systemd unit that runs in a mount namespace of its own (`PrivateTmp=`, `ProtectSystem=`)
 
 
