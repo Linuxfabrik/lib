@@ -11,7 +11,7 @@
 """Communicates with the Shell on Linux and Windows."""
 
 __author__ = 'Linuxfabrik GmbH, Zurich/Switzerland'
-__version__ = '2026110501'
+__version__ = '2026123101'
 
 
 import os
@@ -35,8 +35,16 @@ _KILL_GRACE = 1
 # How long a command that ran into its timeout is given to end on SIGTERM before it is
 # killed. Ending on its own lets it release what it holds: closing a database it only
 # read takes milliseconds, and the bound keeps a command that ignores the signal from
-# extending the caller's deadline by more than this.
+# extending the caller's deadline by more than this. A caller whose command must not be
+# killed while it holds something passes a longer `term_grace` to shell_exec().
 _TERM_GRACE = 2
+
+# The `term_grace` for a command that reads the RPM database. On Berkeley DB (RHEL 8)
+# rpm must not be killed while it is inside the database, and it acts on SIGTERM only
+# between two packages. The first read of a whole database after a reboot took 27 s on
+# a Rocky 8.10 host with 552 packages, so this covers a single step that is as slow as
+# that whole read.
+TERM_GRACE_RPM = 30
 
 RETC_SSHPASS = {
     1: 'Invalid command line argument',
@@ -364,11 +372,11 @@ def _signal_group(pid, signum):
             pass
 
 
-def _kill(p, keep_stdin=False):
+def _kill(p, keep_stdin=False, term_grace=None):
     """End a command and let go of it, without waiting for ever on a child that
     cannot die. On POSIX the command is asked to end first (SIGTERM) and killed
-    (SIGKILL) only if it is still there after `_TERM_GRACE`; on Windows it is
-    terminated right away. It is reaped as far as `_KILL_GRACE` allows and its pipes
+    (SIGKILL) only if it is still there after `term_grace` seconds (`_TERM_GRACE`
+    without one); on Windows it is terminated right away. It is reaped as far as `_KILL_GRACE` allows and its pipes
     are closed. With `keep_stdin`, standard input stays open: a thread is still writing
     to it, and closing a pipe under a blocked write is what a Windows caller must not
     do. The write ends with the process."""
@@ -386,6 +394,18 @@ def _kill(p, keep_stdin=False):
     # host. rpm closes the database on SIGTERM and exits. Verified on Rocky 8 with
     # rpm 4.14.3: a read-only `rpm --query --all` SIGKILLed at random moments broke the
     # database within a few dozen attempts, 400 SIGTERMs did not.
+    #
+    # How long that takes is up to the command. rpm only notes the signal in its handler
+    # (`rpmsqHandler()` in rpmio/rpmsq.c) and exits the next time it polls for it, once
+    # per package in a query (`rpmsqPoll()` in `rpmcliShowMatches()`, lib/query.c), and
+    # not at all while it waits for the lock on the database environment
+    # (`serialize_env()` in lib/backend/db3.c retries on EINTR). A step that stalls on a
+    # busy host outlasts a short grace period, and the SIGKILL that follows lands inside
+    # Berkeley DB after all. Verified on Rocky 8 with rpm 4.14.3: stopped in the middle
+    # of a query, sent SIGTERM and then SIGKILL, rpm broke the database on the second
+    # attempt; sent SIGTERM and continued, it left the database intact 300 times.
+    if term_grace is None:
+        term_grace = _TERM_GRACE
     if os.name != 'nt':
         _signal_group(pid, signal.SIGTERM)
         try:
@@ -393,7 +413,7 @@ def _kill(p, keep_stdin=False):
         except OSError:
             pass
         try:
-            p.wait(timeout=_TERM_GRACE)
+            p.wait(timeout=term_grace)
         except subprocess.TimeoutExpired:
             pass
     # Whatever is left of the group gets no further say, the command included if it
@@ -454,6 +474,7 @@ def shell_exec(
     run_as=None,
     run_as_session=True,
     max_bytes=None,
+    term_grace=None,
 ):
     """
     Execute a command in a subprocess, given as a list of arguments (argv).
@@ -487,8 +508,8 @@ def shell_exec(
     timeout : int or float, optional
         Maximum time (in seconds) to allow the command to run. If exceeded, the
         command and everything it started are asked to end (SIGTERM) and killed
-        (SIGKILL) if they are still running two seconds later; on Windows the command
-        is terminated right away. Defaults to None (no timeout).
+        (SIGKILL) if they are still running `term_grace` seconds later; on Windows the
+        command is terminated right away. Defaults to None (no timeout).
     lc_all : str, optional
         Value to set for the `LC_ALL` environment variable, forcing command output locale.
         Defaults to `'C'` (POSIX "C" locale, i.e., English).
@@ -520,6 +541,17 @@ def shell_exec(
         below 1 or a tuple of another length for example, is refused with
         `(False, message)` before the command is started. Defaults to None, which reads
         everything the command prints, as before.
+    term_grace : int or float, optional
+        How long (in seconds) a command that ran into `timeout` or past `max_bytes` gets
+        to end on SIGTERM before it is killed. Raise it for a command that must not be
+        killed while it holds something and that may need a while to act on the signal:
+        `rpm` on a Berkeley DB database (RHEL 8) exits between two packages only, and
+        killed inside the database it leaves it unusable for `dnf` and `yum`. The call
+        then takes up to `timeout` plus `term_grace` and a second, which whatever limits
+        the caller's own runtime has to allow for. A value that is no number of at least
+        0 is refused with `(False, message)` before the command is started. Has no
+        effect on Windows. Defaults to None (2 seconds); `TERM_GRACE_RPM` is the value
+        for a command that reads the RPM database.
 
     Returns
     -------
@@ -556,6 +588,14 @@ def shell_exec(
         )
     # The program the caller asked for, before `run_as` puts `sudo` in front of it.
     program = cmd[0] if cmd else ''
+    if term_grace is not None and (
+        isinstance(term_grace, bool)
+        or not isinstance(term_grace, (int, float))
+        or term_grace < 0
+    ):
+        return False, (
+            f'term_grace must be None or a number of at least 0, not {term_grace!r}.'
+        )
     limits = None
     if max_bytes is not None:
         # before anything is started: a value that is refused later would leave a child
@@ -645,15 +685,15 @@ def shell_exec(
             except BaseException:
                 # whatever else goes wrong, the command it was reading from does not
                 # outlive the call
-                _kill(p, keep_stdin=_feeding(state))
+                _kill(p, keep_stdin=_feeding(state), term_grace=term_grace)
                 _close_finished_pipes(state)
                 raise
     except subprocess.TimeoutExpired:
-        _kill(p, keep_stdin=_feeding(state))
+        _kill(p, keep_stdin=_feeding(state), term_grace=term_grace)
         _close_finished_pipes(state)
         return False, f'Timeout after {timeout} seconds.'
     except _OutputTooLarge as e:
-        _kill(p, keep_stdin=_feeding(state))
+        _kill(p, keep_stdin=_feeding(state), term_grace=term_grace)
         _close_finished_pipes(state)
         return False, f'The output of {program} exceeded {_size(e.cap)}.'
 

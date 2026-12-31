@@ -391,6 +391,32 @@ class TestShellExec(unittest.TestCase):
             ],
         )
 
+    def test_timeout_waits_as_long_as_term_grace_says(self):
+        # rpm on Berkeley DB exits between two packages only, and under load one of
+        # them takes longer than the default grace period
+        Fake = make_popen(timeout=True)
+        with (
+            mock.patch.object(shell.os, 'name', 'posix'),
+            mock.patch.object(shell.subprocess, 'Popen', Fake),
+        ):
+            success, _ = shell.shell_exec(['sleep', '100'], timeout=1, term_grace=30)
+        self.assertFalse(success)
+        self.assertEqual(
+            Fake.instances[0].calls,
+            ['terminate', ('wait', 30), 'kill', ('wait', shell._KILL_GRACE)],
+        )
+
+    def test_a_term_grace_that_is_no_duration_is_refused(self):
+        for value in ('5', -1, True, False, (1,)):
+            with (
+                self.subTest(value=value),
+                mock.patch.object(shell.subprocess, 'Popen') as popen,
+            ):
+                success, message = shell.shell_exec(['true'], term_grace=value)
+                self.assertFalse(success)
+                self.assertIn('term_grace must be None or a number', message)
+                popen.assert_not_called()
+
     def test_timeout_on_windows_terminates_right_away(self):
         Fake = make_popen(timeout=True)
         with (
@@ -715,6 +741,24 @@ class TestShellExecRealCommands(unittest.TestCase):
             self.assertFalse(success)
             self.assertEqual(result, 'Timeout after 1 seconds.')
             self.assertTrue(os.path.exists(marker))
+
+    @unittest.skipIf(os.name == 'nt', 'SIGTERM and traps are POSIX')
+    def test_real_timeout_with_term_grace_waits_for_a_slow_clean_up(self):
+        # a command that needs longer than the default grace period to act on SIGTERM
+        # is killed in the middle of it, unless the caller grants it the time
+        script = 'trap "sleep 3; echo done > {}; exit 0" TERM; sleep 30 & wait'
+        with tempfile.TemporaryDirectory() as scratch:
+            killed = os.path.join(scratch, 'killed')
+            shell.shell_exec(['sh', '-c', script.format(killed)], timeout=1)
+            self.assertFalse(os.path.exists(killed))
+
+            spared = os.path.join(scratch, 'spared')
+            success, result = shell.shell_exec(
+                ['sh', '-c', script.format(spared)], timeout=1, term_grace=20
+            )
+            self.assertFalse(success)
+            self.assertEqual(result, 'Timeout after 1 seconds.')
+            self.assertTrue(os.path.exists(spared))
 
     @unittest.skipIf(os.name == 'nt', 'SIGTERM and traps are POSIX')
     def test_real_timeout_kills_a_command_that_ignores_sigterm(self):

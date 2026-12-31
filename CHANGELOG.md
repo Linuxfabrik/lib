@@ -34,7 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 * base.py: `oao()` and `cu()` collapse two or more blank lines in a row into one
 * redfish.py: `get_sensor_state()` ignores `-1` upper thresholds and energy totals; `get_*()` strip strings and map `null` to `''`; memory slot falls back to `DeviceLocator`; SEL entries and perfdata labels are cleaned up
-* shell.py: `shell_exec()` asks a command that runs into its timeout to end (SIGTERM) and kills it only if it is still running 2 seconds later
+* shell.py: `shell_exec()` asks a command that runs into its timeout to end (SIGTERM) and kills it only if it is still running 2 seconds later, or `term_grace` seconds where the caller sets it (`TERM_GRACE_RPM` for a command that reads the RPM database)
 
 
 ### Fixed
