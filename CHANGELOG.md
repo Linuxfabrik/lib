@@ -7,6 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+tbd
+
+
+## [v8.4.0] - 2026-12-31
+
 **Highlights:** `logsource.py` groups log lines by what they say, `openmetrics.py` reads Prometheus `/metrics` endpoints, `icinga.py` reads the Icinga Director configuration, and `shell_exec()` gives a command that runs into its timeout two seconds to end.
 
 ### Added
@@ -978,7 +983,8 @@ Minor improvements, barely any changes.
 Initial release.
 
 
-[Unreleased]: https://github.com/Linuxfabrik/lib/compare/v8.3.0...HEAD
+[Unreleased]: https://github.com/Linuxfabrik/lib/compare/v8.4.0...HEAD
+[v8.4.0]: https://github.com/Linuxfabrik/lib/compare/v8.3.0...v8.4.0
 [v8.3.0]: https://github.com/Linuxfabrik/lib/compare/v8.2.0...v8.3.0
 [v8.2.0]: https://github.com/Linuxfabrik/lib/compare/v8.1.0...v8.2.0
 [v8.1.0]: https://github.com/Linuxfabrik/lib/compare/v8.0.0...v8.1.0
